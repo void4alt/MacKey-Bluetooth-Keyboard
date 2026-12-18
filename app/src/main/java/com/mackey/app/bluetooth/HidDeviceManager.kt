@@ -13,9 +13,14 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,6 +39,8 @@ class HidDeviceManager(private val context: Context) {
         private const val DEVICE_NAME = "MacKey Keyboard"
         private const val DEVICE_DESCRIPTION = "Wireless Mac Keyboard"
         private const val DEVICE_PROVIDER = "MacKey"
+        private const val MAX_KEYS = 6
+        private const val MAX_RECONNECT_ATTEMPTS = 3
     }
 
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
@@ -41,9 +48,14 @@ class HidDeviceManager(private val context: Context) {
 
     private var hidDevice: BluetoothHidDevice? = null
     private var isAppRegistered = false
+    private var isProxyRequested = false
     private val executor = Executors.newSingleThreadExecutor()
     private val hidDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
-    private val scope = CoroutineScope(Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + hidDispatcher)
+    private val commandChannel = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+
+    // 6KRO active key set, accessed exclusively from the single-threaded commandChannel consumer
+    private val activeKeys = LinkedHashSet<Byte>()
 
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -51,17 +63,38 @@ class HidDeviceManager(private val context: Context) {
     private val _capsLockActive = MutableStateFlow(false)
     val capsLockActive: StateFlow<Boolean> = _capsLockActive.asStateFlow()
 
+    private val _bondedDevices = MutableStateFlow<List<BluetoothDevice>>(emptyList())
+    val bondedDevices: StateFlow<List<BluetoothDevice>> = _bondedDevices.asStateFlow()
+
+    @Volatile
     private var currentHostDevice: BluetoothDevice? = null
     private var lastHostDevice: BluetoothDevice? = null
     private var isExplicitDisconnect = false
+    private var reconnectAttempts = 0
+    private var reconnectJob: Job? = null
 
-    // Lock to prevent concurrent sendReport collisions over the Bluetooth interrupt pipe
+    // Lock to prevent concurrent sendReport collisions during immediate destroy() teardown
     private val reportLock = Any()
+
+    init {
+        scope.launch {
+            for (command in commandChannel) {
+                try {
+                    command()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error executing HID command", e)
+                }
+            }
+        }
+    }
 
     private val profileListener = object : BluetoothProfile.ServiceListener {
         override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
             if (profile == BluetoothProfile.HID_DEVICE) {
                 Log.d(TAG, "BluetoothProfile.HID_DEVICE connected.")
+                isProxyRequested = false
                 hidDevice = proxy as BluetoothHidDevice
                 registerHidApp()
             }
@@ -70,14 +103,18 @@ class HidDeviceManager(private val context: Context) {
         override fun onServiceDisconnected(profile: Int) {
             if (profile == BluetoothProfile.HID_DEVICE) {
                 Log.d(TAG, "BluetoothProfile.HID_DEVICE disconnected.")
+                isProxyRequested = false
                 hidDevice = null
                 isAppRegistered = false
+                currentHostDevice = null
                 _connectionState.value = ConnectionState.Disconnected
+                refreshBondedDevices()
             }
         }
     }
 
     private val hidCallback = object : BluetoothHidDevice.Callback() {
+        @SuppressLint("MissingPermission")
         override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
             super.onAppStatusChanged(pluggedDevice, registered)
             isAppRegistered = registered
@@ -86,21 +123,29 @@ class HidDeviceManager(private val context: Context) {
                 _connectionState.value = ConnectionState.Error("HID App registration failed or unregistered.")
             } else if (pluggedDevice != null) {
                 currentHostDevice = pluggedDevice
+                lastHostDevice = pluggedDevice
+                reconnectAttempts = 0
                 _connectionState.value = ConnectionState.Connected(pluggedDevice)
+                refreshBondedDevices()
             }
         }
 
+        @SuppressLint("MissingPermission")
         override fun onConnectionStateChanged(device: BluetoothDevice?, state: Int) {
             super.onConnectionStateChanged(device, state)
             Log.d(TAG, "onConnectionStateChanged: device = ${device?.name}, state = $state")
             when (state) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    reconnectJob?.cancel()
+                    reconnectJob = null
+                    reconnectAttempts = 0
                     currentHostDevice = device
                     if (device != null) {
                         lastHostDevice = device
                         isExplicitDisconnect = false
                         _connectionState.value = ConnectionState.Connected(device)
                     }
+                    refreshBondedDevices()
                 }
                 BluetoothProfile.STATE_CONNECTING -> {
                     _connectionState.value = ConnectionState.Connecting(device)
@@ -111,14 +156,26 @@ class HidDeviceManager(private val context: Context) {
                     }
                     _connectionState.value = ConnectionState.Disconnected
                     releaseAllKeys()
+                    refreshBondedDevices()
 
-                    // Auto-reconnect if connection was dropped unexpectedly and Bluetooth is on
-                    if (!isExplicitDisconnect && bluetoothAdapter?.isEnabled == true && lastHostDevice != null) {
-                        val hostToReconnect = lastHostDevice
-                        scope.launch {
+                    // Auto-reconnect if connection dropped unexpectedly, BT is enabled, permissions granted, and within retry limit
+                    val hostToReconnect = lastHostDevice
+                    if (!isExplicitDisconnect &&
+                        bluetoothAdapter?.isEnabled == true &&
+                        hostToReconnect != null &&
+                        checkMissingPermissions().isEmpty() &&
+                        reconnectAttempts < MAX_RECONNECT_ATTEMPTS
+                    ) {
+                        reconnectAttempts++
+                        reconnectJob?.cancel()
+                        reconnectJob = scope.launch {
                             delay(2000L)
-                            if (currentHostDevice == null && hostToReconnect != null && !isExplicitDisconnect) {
-                                Log.d(TAG, "Attempting auto-reconnect to ${hostToReconnect.name}")
+                            if (currentHostDevice == null &&
+                                !isExplicitDisconnect &&
+                                bluetoothAdapter?.isEnabled == true &&
+                                checkMissingPermissions().isEmpty()
+                            ) {
+                                Log.d(TAG, "Attempting auto-reconnect ($reconnectAttempts/$MAX_RECONNECT_ATTEMPTS) to ${hostToReconnect.name}")
                                 connect(hostToReconnect)
                             }
                         }
@@ -130,19 +187,31 @@ class HidDeviceManager(private val context: Context) {
             }
         }
 
+        @SuppressLint("MissingPermission")
         override fun onGetReport(device: BluetoothDevice?, type: Byte, id: Byte, bufferSize: Int) {
             super.onGetReport(device, type, id, bufferSize)
-            // Respond with empty report if queried by macOS host
             if (device != null && hidDevice != null) {
-                val emptyData = ByteArray(8)
-                hidDevice?.replyReport(device, type, id, emptyData)
+                val emptyData = when (id) {
+                    HidConstants.REPORT_ID_KEYBOARD -> ByteArray(8)
+                    HidConstants.REPORT_ID_CONSUMER -> ByteArray(2)
+                    else -> ByteArray(8)
+                }
+                try {
+                    hidDevice?.replyReport(device, type, id, emptyData)
+                } catch (e: SecurityException) {
+                    Log.e(TAG, "Missing permission in onGetReport", e)
+                }
             }
         }
 
         override fun onSetReport(device: BluetoothDevice?, type: Byte, id: Byte, data: ByteArray?) {
             super.onSetReport(device, type, id, data)
             // macOS sends LED state (Num Lock: 0x01, Caps Lock: 0x02, Scroll Lock: 0x04)
-            if (data != null && data.isNotEmpty()) {
+            if (type == BluetoothHidDevice.REPORT_TYPE_OUTPUT &&
+                id == HidConstants.REPORT_ID_KEYBOARD &&
+                data != null &&
+                data.isNotEmpty()
+            ) {
                 val ledState = data[0].toInt()
                 val isCaps = (ledState and 0x02) != 0
                 _capsLockActive.value = isCaps
@@ -152,7 +221,7 @@ class HidDeviceManager(private val context: Context) {
     }
 
     /**
-     * Initializes the Bluetooth HID Proxy. Call during App startup.
+     * Initializes the Bluetooth HID Proxy idempotently. Call during App startup.
      */
     fun initialize() {
         val adapter = bluetoothAdapter
@@ -172,13 +241,29 @@ class HidDeviceManager(private val context: Context) {
             return
         }
 
+        refreshBondedDevices()
+
+        if (hidDevice != null) {
+            if (!isAppRegistered) {
+                registerHidApp()
+            }
+            return
+        }
+
+        if (isProxyRequested) {
+            return
+        }
+
         try {
+            isProxyRequested = true
             val success = adapter.getProfileProxy(context, profileListener, BluetoothProfile.HID_DEVICE)
             if (!success) {
+                isProxyRequested = false
                 Log.e(TAG, "getProfileProxy returned false. HID Device profile not supported.")
                 _connectionState.value = ConnectionState.NotSupported
             }
         } catch (e: Exception) {
+            isProxyRequested = false
             Log.e(TAG, "Failed to get HID proxy", e)
             _connectionState.value = ConnectionState.Error(e.message ?: "Failed to initialize HID")
         }
@@ -255,14 +340,35 @@ class HidDeviceManager(private val context: Context) {
      */
     @SuppressLint("MissingPermission")
     fun connect(device: BluetoothDevice) {
-        val hid = hidDevice ?: return
+        val missing = checkMissingPermissions()
+        if (missing.isNotEmpty()) {
+            _connectionState.value = ConnectionState.PermissionDenied(missing)
+            return
+        }
+
+        val hid = hidDevice
+        if (hid == null) {
+            initialize()
+            return
+        }
+
+        reconnectJob?.cancel()
+        reconnectJob = null
+        isExplicitDisconnect = false
         currentHostDevice = device
         _connectionState.value = ConnectionState.Connecting(device)
+        refreshBondedDevices()
+
         try {
             val result = hid.connect(device)
             Log.d(TAG, "connect() returned: $result to ${device.name}")
+        } catch (e: SecurityException) {
+            Log.e(TAG, "Missing permission to connect", e)
+            currentHostDevice = null
+            _connectionState.value = ConnectionState.PermissionDenied(checkMissingPermissions())
         } catch (e: Exception) {
             Log.e(TAG, "Failed to connect to device", e)
+            currentHostDevice = null
             _connectionState.value = ConnectionState.Error("Connection request failed: ${e.message}")
         }
     }
@@ -272,7 +378,11 @@ class HidDeviceManager(private val context: Context) {
      */
     @SuppressLint("MissingPermission")
     fun disconnect() {
+        reconnectJob?.cancel()
+        reconnectJob = null
         isExplicitDisconnect = true
+        reconnectAttempts = 0
+
         val hid = hidDevice
         val host = currentHostDevice
         if (hid != null && host != null) {
@@ -280,159 +390,273 @@ class HidDeviceManager(private val context: Context) {
             releaseAllKeys()
             try {
                 hid.disconnect(host)
+            } catch (e: SecurityException) {
+                Log.e(TAG, "Missing permission to disconnect", e)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to disconnect", e)
             }
         }
         currentHostDevice = null
         _connectionState.value = ConnectionState.Disconnected
+        refreshBondedDevices()
     }
 
     /**
-     * Retrieves currently bonded / paired devices.
+     * Retrieves currently bonded / paired devices safely.
      */
     @SuppressLint("MissingPermission")
     fun getBondedDevices(): List<BluetoothDevice> {
-        return bluetoothAdapter?.bondedDevices?.toList() ?: emptyList()
+        if (checkMissingPermissions().isNotEmpty()) return emptyList()
+        return try {
+            bluetoothAdapter?.bondedDevices?.toList() ?: emptyList()
+        } catch (e: SecurityException) {
+            Log.w(TAG, "SecurityException reading bondedDevices", e)
+            emptyList()
+        }
     }
 
     /**
-     * Sends an 8-byte standard keyboard report to the connected Mac.
-     * Offloaded asynchronously to a dedicated single-threaded dispatcher to prevent
-     * UI thread blocking, eliminating touch lag and skipped frames.
+     * Refreshes and updates the bondedDevices StateFlow safely.
      */
+    fun refreshBondedDevices(): List<BluetoothDevice> {
+        val devices = getBondedDevices()
+        _bondedDevices.value = devices
+        return devices
+    }
+
+    fun isConnected(): Boolean {
+        return currentHostDevice != null &&
+            hidDevice != null &&
+            _connectionState.value is ConnectionState.Connected
+    }
+
     @SuppressLint("MissingPermission")
-    fun sendKeyboardReport(modifier: Byte, keycodes: ByteArray) {
-        val host = currentHostDevice ?: return
-        val hid = hidDevice ?: return
-
-        val payload = ByteArray(8)
-        payload[0] = modifier
-        payload[1] = 0x00 // Reserved padding
-        for (i in 0 until minOf(keycodes.size, 6)) {
-            payload[2 + i] = keycodes[i]
-        }
-
-        scope.launch(hidDispatcher) {
-            synchronized(reportLock) {
-                try {
-                    hid.sendReport(host, HidConstants.REPORT_ID_KEYBOARD.toInt(), payload)
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error sending keyboard report", e)
-                }
+    private fun sendReportDirect(reportId: Int, payload: ByteArray): Boolean {
+        val host = currentHostDevice ?: return false
+        val hid = hidDevice ?: return false
+        return synchronized(reportLock) {
+            try {
+                hid.sendReport(host, reportId, payload)
+            } catch (e: SecurityException) {
+                Log.e(TAG, "Missing permission sending report", e)
+                false
+            } catch (e: Exception) {
+                Log.e(TAG, "Error sending HID report", e)
+                false
             }
         }
     }
 
     /**
-     * Presses a key down with the specified modifier bitmask.
+     * Sends an 8-byte standard keyboard report to the connected Mac via the FIFO queue.
+     */
+    fun sendKeyboardReport(modifier: Byte, keycodes: ByteArray) {
+        val payload = MacKeyMapper.packKeyboardReport(modifier, keycodes.toList())
+        commandChannel.trySend {
+            sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), payload)
+        }
+    }
+
+    /**
+     * Adds keycode to the active 6KRO set (evicting the oldest if > 6) and enqueues the report.
      */
     fun sendKeyDown(modifier: Byte, keycode: Byte) {
-        sendKeyboardReport(modifier, byteArrayOf(keycode))
-    }
-
-    /**
-     * Releases pressed keys. Can optionally preserve active modifier.
-     */
-    fun sendKeyUp(modifier: Byte = 0x00) {
-        sendKeyboardReport(modifier, ByteArray(0))
-    }
-
-    /**
-     * Sends an authentic Mac keystroke sequence:
-     * For modifier combos (e.g. ⌘C, ⌘Space):
-     * 1. Assert modifier down (Command)
-     * 2. Press key while modifier is held (Command + C)
-     * 3. Release key while modifier is still held
-     * 4. Release modifier
-     *
-     * This exact 4-step sequence ensures macOS window server, event tap,
-     * and global shortcuts (Spotlight, App Switcher, Copy/Paste) register 100% reliably.
-     */
-    fun sendKeyStroke(modifier: Byte, keycode: Byte, holdMs: Long = 35L, onComplete: (() -> Unit)? = null) {
-        scope.launch {
-            if (modifier != HidConstants.MODIFIER_NONE) {
-                // Step 1: Modifier Down
-                sendKeyboardReport(modifier, ByteArray(0))
-                delay(15L)
-                // Step 2: Key Down with Modifier
-                sendKeyboardReport(modifier, byteArrayOf(keycode))
-                delay(holdMs)
-                // Step 3: Key Up with Modifier held
-                sendKeyboardReport(modifier, ByteArray(0))
-                delay(15L)
-                // Step 4: Modifier Up
-                sendKeyboardReport(HidConstants.MODIFIER_NONE, ByteArray(0))
-            } else {
-                sendKeyboardReport(HidConstants.MODIFIER_NONE, byteArrayOf(keycode))
-                delay(holdMs)
-                sendKeyboardReport(HidConstants.MODIFIER_NONE, ByteArray(0))
+        commandChannel.trySend {
+            if (keycode != HidConstants.KEY_NONE) {
+                if (!activeKeys.contains(keycode) && activeKeys.size >= MAX_KEYS) {
+                    val iterator = activeKeys.iterator()
+                    if (iterator.hasNext()) {
+                        iterator.next()
+                        iterator.remove()
+                    }
+                }
+                activeKeys.add(keycode)
             }
-            onComplete?.invoke()
+            val payload = MacKeyMapper.packKeyboardReport(modifier, activeKeys)
+            sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), payload)
         }
     }
 
     /**
-     * Sends a 2-byte Consumer Control report (Media keys, Volume, Brightness).
+     * Removes ONLY keycode from the active 6KRO set and enqueues the report, keeping other held keys pressed.
      */
-    @SuppressLint("MissingPermission")
-    fun sendConsumerKey(consumerMask: Short, holdMs: Long = 30L) {
-        val host = currentHostDevice ?: return
-        val hid = hidDevice ?: return
-
-        scope.launch {
-            val pressPayload = byteArrayOf(
-                (consumerMask.toInt() and 0xFF).toByte(),
-                ((consumerMask.toInt() shr 8) and 0xFF).toByte()
-            )
-            val releasePayload = byteArrayOf(0x00, 0x00)
-
-            synchronized(reportLock) {
-                try {
-                    hid.sendReport(host, HidConstants.REPORT_ID_CONSUMER.toInt(), pressPayload)
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error sending consumer report", e)
-                }
-            }
-
-            delay(holdMs)
-
-            synchronized(reportLock) {
-                try {
-                    hid.sendReport(host, HidConstants.REPORT_ID_CONSUMER.toInt(), releasePayload)
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error releasing consumer report", e)
-                }
-            }
+    fun sendKeyUp(keycode: Byte, modifier: Byte) {
+        commandChannel.trySend {
+            activeKeys.remove(keycode)
+            val payload = MacKeyMapper.packKeyboardReport(modifier, activeKeys)
+            sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), payload)
         }
     }
 
     /**
-     * Release all keys and reset keyboard buffer on the Mac.
-     * Prevents stuck keys if connection drops or screen unmounts.
+     * Updates the modifier byte while preserving all currently held keys.
      */
-    @SuppressLint("MissingPermission")
-    fun releaseAllKeys() {
-        val host = currentHostDevice ?: return
-        val hid = hidDevice ?: return
+    fun sendModifierUpdate(modifier: Byte) {
+        commandChannel.trySend {
+            val payload = MacKeyMapper.packKeyboardReport(modifier, activeKeys)
+            sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), payload)
+        }
+    }
 
-        synchronized(reportLock) {
+    /**
+     * Sends an authentic Mac keystroke sequence strictly inside the FIFO queue:
+     * If modifier != MODIFIER_NONE: mod down -> mod+key down -> mod key up -> mod up.
+     * Otherwise: key down -> delay(holdMs) -> key up.
+     */
+    fun sendKeyStroke(modifier: Byte, keycode: Byte, holdMs: Long = 20L, onComplete: (() -> Unit)? = null) {
+        commandChannel.trySend {
             try {
-                // Clear Keyboard Report
-                hid.sendReport(host, HidConstants.REPORT_ID_KEYBOARD.toInt(), ByteArray(8))
-                // Clear Consumer Report
-                hid.sendReport(host, HidConstants.REPORT_ID_CONSUMER.toInt(), ByteArray(2))
-            } catch (e: Exception) {
-                Log.w(TAG, "Could not send release report: ${e.message}")
+                activeKeys.clear()
+                if (modifier != HidConstants.MODIFIER_NONE) {
+                    // Step 1: Modifier Down
+                    sendReportDirect(
+                        HidConstants.REPORT_ID_KEYBOARD.toInt(),
+                        MacKeyMapper.packKeyboardReport(modifier, emptyList())
+                    )
+                    delay(15L)
+                    // Step 2: Key Down with Modifier
+                    sendReportDirect(
+                        HidConstants.REPORT_ID_KEYBOARD.toInt(),
+                        MacKeyMapper.packKeyboardReport(modifier, listOf(keycode))
+                    )
+                    delay(holdMs)
+                    // Step 3: Key Up with Modifier held
+                    sendReportDirect(
+                        HidConstants.REPORT_ID_KEYBOARD.toInt(),
+                        MacKeyMapper.packKeyboardReport(modifier, emptyList())
+                    )
+                    delay(15L)
+                    // Step 4: Modifier Up
+                    sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), ByteArray(8))
+                } else {
+                    sendReportDirect(
+                        HidConstants.REPORT_ID_KEYBOARD.toInt(),
+                        MacKeyMapper.packKeyboardReport(HidConstants.MODIFIER_NONE, listOf(keycode))
+                    )
+                    delay(holdMs)
+                    sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), ByteArray(8))
+                }
+            } finally {
+                onComplete?.invoke()
             }
         }
     }
 
     /**
-     * Clean up and release proxy.
+     * Fast FIFO enqueue for Live Type: streams each character sequentially.
      */
+    fun sendTextImmediate(text: CharSequence) {
+        if (text.isEmpty()) return
+        val snapshot = text.toString()
+        commandChannel.trySend {
+            activeKeys.clear()
+            var prevKeycode: Byte = HidConstants.KEY_NONE
+            var prevModifier: Byte = HidConstants.MODIFIER_NONE
+            for (ch in snapshot) {
+                if (ch == '\r') continue
+                if (!isConnected()) break
+                val stroke = MacKeyMapper.charToKeyStroke(ch) ?: continue
+                if (prevKeycode != HidConstants.KEY_NONE &&
+                    (stroke.keycode == prevKeycode || stroke.modifier != prevModifier)
+                ) {
+                    delay(8L)
+                }
+                sendReportDirect(
+                    HidConstants.REPORT_ID_KEYBOARD.toInt(),
+                    MacKeyMapper.packKeyboardReport(stroke.modifier, listOf(stroke.keycode))
+                )
+                delay(4L)
+                sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), ByteArray(8))
+                delay(4L)
+                prevKeycode = stroke.keycode
+                prevModifier = stroke.modifier
+            }
+        }
+    }
+
+    /**
+     * Fast FIFO enqueue of count backspace keystrokes for Live Type deletions.
+     */
+    fun sendBackspaces(count: Int) {
+        if (count <= 0) return
+        commandChannel.trySend {
+            activeKeys.clear()
+            val downPayload = MacKeyMapper.packKeyboardReport(
+                HidConstants.MODIFIER_NONE,
+                listOf(HidConstants.KEY_BACKSPACE)
+            )
+            val upPayload = ByteArray(8)
+            for (i in 0 until count) {
+                if (!isConnected()) break
+                sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), downPayload)
+                delay(4L)
+                sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), upPayload)
+                delay(if (i < count - 1) 8L else 4L)
+            }
+        }
+    }
+
+    /**
+     * Enqueues a keyboard report on the FIFO queue and awaits the boolean return value
+     * of hid.sendReport (with 1 brief retry on false).
+     */
+    suspend fun sendKeyboardReportAwait(modifier: Byte, keycodes: ByteArray): Boolean {
+        if (!isConnected()) return false
+        val deferred = CompletableDeferred<Boolean>()
+        val payload = MacKeyMapper.packKeyboardReport(modifier, keycodes.toList())
+        val sent = commandChannel.trySend {
+            var ok = sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), payload)
+            if (!ok && isConnected()) {
+                delay(4L)
+                ok = sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), payload)
+            }
+            deferred.complete(ok)
+        }
+        if (sent.isFailure) return false
+        return deferred.await()
+    }
+
+    /**
+     * Sends a 2-byte Consumer Control report (Media keys, Volume, Brightness) inside the FIFO queue.
+     */
+    fun sendConsumerKey(consumerMask: Short, holdMs: Long = 25L) {
+        val pressPayload = byteArrayOf(
+            (consumerMask.toInt() and 0xFF).toByte(),
+            ((consumerMask.toInt() shr 8) and 0xFF).toByte()
+        )
+        val releasePayload = byteArrayOf(0x00, 0x00)
+        commandChannel.trySend {
+            sendReportDirect(HidConstants.REPORT_ID_CONSUMER.toInt(), pressPayload)
+            delay(holdMs)
+            sendReportDirect(HidConstants.REPORT_ID_CONSUMER.toInt(), releasePayload)
+        }
+    }
+
+    /**
+     * Clears the active 6KRO set and enqueues zeroed keyboard + consumer reports in FIFO order.
+     */
+    fun releaseAllKeys() {
+        commandChannel.trySend {
+            activeKeys.clear()
+            sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), ByteArray(8))
+            sendReportDirect(HidConstants.REPORT_ID_CONSUMER.toInt(), ByteArray(2))
+        }
+    }
+
+    /**
+     * Clean up and release proxy, channels, and executors.
+     */
+    @SuppressLint("MissingPermission")
     fun destroy() {
-        releaseAllKeys()
+        reconnectJob?.cancel()
+        reconnectJob = null
+
+        sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), ByteArray(8))
+        sendReportDirect(HidConstants.REPORT_ID_CONSUMER.toInt(), ByteArray(2))
+
+        commandChannel.close()
+        scope.cancel()
+
         try {
             hidDevice?.let { hid ->
                 isAppRegistered = false
@@ -441,8 +665,12 @@ class HidDeviceManager(private val context: Context) {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error destroying HidDeviceManager", e)
+        } finally {
+            hidDevice = null
+            currentHostDevice = null
+            isProxyRequested = false
+            executor.shutdown()
+            hidDispatcher.close()
         }
-        hidDevice = null
     }
 }
-

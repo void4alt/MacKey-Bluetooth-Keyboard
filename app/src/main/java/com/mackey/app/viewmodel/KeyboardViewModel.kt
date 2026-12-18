@@ -1,9 +1,11 @@
 package com.mackey.app.viewmodel
 
 import android.app.Application
+import android.bluetooth.BluetoothDevice
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.os.VibratorManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.mackey.app.bluetooth.ConnectionState
@@ -23,6 +25,7 @@ class KeyboardViewModel(application: Application) : AndroidViewModel(application
 
     val hidManager = HidDeviceManager(application.applicationContext)
     val connectionState: StateFlow<ConnectionState> = hidManager.connectionState
+    val bondedDevices: StateFlow<List<BluetoothDevice>> = hidManager.bondedDevices
 
     // Caps Lock state (combines host LED feedback + local toggle)
     private val _capsLockState = MutableStateFlow(false)
@@ -50,10 +53,22 @@ class KeyboardViewModel(application: Application) : AndroidViewModel(application
 
     private var textStreamJob: Job? = null
 
-    private val vibrator = application.getSystemService(Vibrator::class.java)
+    // Track currently held non-modifier keys for clean 6KRO rollover
+    private val heldKeys = LinkedHashSet<Byte>()
+
+    private val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        application.getSystemService(VibratorManager::class.java)?.defaultVibrator
+    } else {
+        @Suppress("DEPRECATION")
+        application.getSystemService(Vibrator::class.java)
+    }
+    private val hasVibrator: Boolean = vibrator?.hasVibrator() == true
 
     init {
-        hidManager.initialize()
+        try {
+            hidManager.initialize()
+        } catch (_: Exception) {
+        }
         // Sync CapsLock with host LED reports from macOS
         viewModelScope.launch {
             hidManager.capsLockActive.collect { hostCaps ->
@@ -62,69 +77,80 @@ class KeyboardViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun toggleCapsLock() {
-        val newState = !_capsLockState.value
-        _capsLockState.value = newState
-        triggerHaptic(2)
+    fun toggleCapsLock(hapticEnabled: Boolean = true, hapticStrength: Int = 2) {
+        _capsLockState.value = !_capsLockState.value
+        triggerHaptic(hapticEnabled, hapticStrength)
         hidManager.sendKeyStroke(HidConstants.MODIFIER_NONE, HidConstants.KEY_CAPSLOCK, holdMs = 40L)
     }
 
-    fun triggerHaptic(strength: Int = 1) {
-        if (vibrator == null || !vibrator.hasVibrator()) return
+    fun triggerHaptic(enabled: Boolean = true, strength: Int = 1) {
+        if (!enabled || !hasVibrator || vibrator == null) return
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val effectId = when (strength) {
+                    1 -> VibrationEffect.EFFECT_TICK
+                    2 -> VibrationEffect.EFFECT_CLICK
+                    3 -> VibrationEffect.EFFECT_HEAVY_CLICK
+                    else -> VibrationEffect.EFFECT_TICK
+                }
+                vibrator.vibrate(VibrationEffect.createPredefined(effectId))
+            } else {
                 val amplitude = when (strength) {
-                    1 -> 35
-                    2 -> 90
+                    1 -> 40
+                    2 -> 100
                     3 -> 180
                     else -> 60
                 }
-                vibrator.vibrate(VibrationEffect.createOneShot(12L, amplitude))
-            } else {
-                @Suppress("DEPRECATION")
-                vibrator.vibrate(12L)
+                vibrator.vibrate(VibrationEffect.createOneShot(6L, amplitude))
             }
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+        }
     }
 
     /**
      * Handles normal key press down.
+     * Captures latched + locked modifiers for this key down, then immediately consumes
+     * latched modifiers so fast 6KRO rollover (e.g. Shift + H then 'e') does not
+     * accidentally apply the latched modifier to subsequent keys.
      */
-    fun onKeyDown(key: KeyItem, hapticStrength: Int = 1) {
-        triggerHaptic(hapticStrength)
+    fun onKeyDown(key: KeyItem, hapticEnabled: Boolean = true, hapticStrength: Int = 1) {
+        triggerHaptic(hapticEnabled, hapticStrength)
 
         if (key.type == KeyType.MODIFIER) {
-            handleModifierTap(key.modifierBit)
+            handleModifierTap(key.modifierBit, hapticEnabled = false, hapticStrength = hapticStrength)
             return
         }
 
-        val effectiveModifier = (_latchedModifiers.value.toInt() or _lockedModifiers.value.toInt()).toByte()
-
         if (key.keycode != HidConstants.KEY_NONE) {
+            val effectiveModifier = (_latchedModifiers.value.toInt() or _lockedModifiers.value.toInt()).toByte()
+            heldKeys.add(key.keycode)
             hidManager.sendKeyDown(effectiveModifier, key.keycode)
+            if (_latchedModifiers.value != HidConstants.MODIFIER_NONE) {
+                _latchedModifiers.value = HidConstants.MODIFIER_NONE
+            }
         }
     }
 
     /**
-     * Handles key release up. Clears latched (single-press) modifiers cleanly after key release.
+     * Handles key release up strictly in FIFO order via hidManager.
      */
     fun onKeyUp(key: KeyItem) {
-        if (key.type == KeyType.MODIFIER) return
+        if (key.type == KeyType.MODIFIER || key.keycode == HidConstants.KEY_NONE) return
 
-        val hadLatched = _latchedModifiers.value != HidConstants.MODIFIER_NONE
-        val currentMod = (_latchedModifiers.value.toInt() or _lockedModifiers.value.toInt()).toByte()
+        heldKeys.remove(key.keycode)
+        val currentModifier = (_latchedModifiers.value.toInt() or _lockedModifiers.value.toInt()).toByte()
+        hidManager.sendKeyUp(key.keycode, currentModifier)
+    }
 
-        // Release the key first while keeping the modifier asserted
-        hidManager.sendKeyUp(currentMod)
+    /**
+     * Pulses a held key smoothly for key repeat without clearing modifier locks.
+     */
+    fun onKeyRepeat(key: KeyItem) {
+        if (key.type == KeyType.MODIFIER || key.keycode == HidConstants.KEY_NONE) return
 
-        if (hadLatched) {
-            viewModelScope.launch {
-                delay(20L)
-                _latchedModifiers.value = HidConstants.MODIFIER_NONE
-                val lockedOnly = _lockedModifiers.value
-                hidManager.sendKeyUp(lockedOnly)
-            }
-        }
+        val effectiveModifier = (_latchedModifiers.value.toInt() or _lockedModifiers.value.toInt()).toByte()
+        hidManager.sendKeyUp(key.keycode, effectiveModifier)
+        hidManager.sendKeyDown(effectiveModifier, key.keycode)
     }
 
     /**
@@ -133,42 +159,40 @@ class KeyboardViewModel(application: Application) : AndroidViewModel(application
      * - If latched, lock it (double tap).
      * - If off, latch it.
      */
-    fun handleModifierTap(modifierBit: Byte) {
+    fun handleModifierTap(modifierBit: Byte, hapticEnabled: Boolean = true, hapticStrength: Int = 1) {
+        triggerHaptic(hapticEnabled, hapticStrength)
+
         val isLocked = (_lockedModifiers.value.toInt() and modifierBit.toInt()) != 0
         val isLatched = (_latchedModifiers.value.toInt() and modifierBit.toInt()) != 0
 
         when {
             isLocked -> {
-                // Unlock
                 _lockedModifiers.value = (_lockedModifiers.value.toInt() and modifierBit.toInt().inv()).toByte()
                 _latchedModifiers.value = (_latchedModifiers.value.toInt() and modifierBit.toInt().inv()).toByte()
             }
             isLatched -> {
-                // Lock
                 _latchedModifiers.value = (_latchedModifiers.value.toInt() and modifierBit.toInt().inv()).toByte()
                 _lockedModifiers.value = (_lockedModifiers.value.toInt() or modifierBit.toInt()).toByte()
             }
             else -> {
-                // Latch for next stroke
                 _latchedModifiers.value = (_latchedModifiers.value.toInt() or modifierBit.toInt()).toByte()
             }
         }
 
-        // Send modifier update to host
         val currentMod = (_latchedModifiers.value.toInt() or _lockedModifiers.value.toInt()).toByte()
-        hidManager.sendKeyUp(currentMod)
+        hidManager.sendModifierUpdate(currentMod)
     }
 
-    fun toggleFn() {
+    fun toggleFn(hapticEnabled: Boolean = true, hapticStrength: Int = 1) {
         _fnActive.value = !_fnActive.value
-        triggerHaptic(1)
+        triggerHaptic(hapticEnabled, hapticStrength)
     }
 
     /**
      * Executes a Mac shortcut atomically.
      */
-    fun triggerShortcut(shortcut: ShortcutItem, hapticStrength: Int = 2) {
-        triggerHaptic(hapticStrength)
+    fun triggerShortcut(shortcut: ShortcutItem, hapticEnabled: Boolean = true, hapticStrength: Int = 2) {
+        triggerHaptic(hapticEnabled, hapticStrength)
         hidManager.sendKeyStroke(shortcut.modifierMask, shortcut.keycode)
         _latchedModifiers.value = HidConstants.MODIFIER_NONE
     }
@@ -176,8 +200,8 @@ class KeyboardViewModel(application: Application) : AndroidViewModel(application
     /**
      * Executes a consumer key (Volume, Brightness, Play/Pause).
      */
-    fun triggerConsumerKey(consumerMask: Short, hapticStrength: Int = 1) {
-        triggerHaptic(hapticStrength)
+    fun triggerConsumerKey(consumerMask: Short, hapticEnabled: Boolean = true, hapticStrength: Int = 1) {
+        triggerHaptic(hapticEnabled, hapticStrength)
         hidManager.sendConsumerKey(consumerMask)
     }
 
@@ -191,15 +215,52 @@ class KeyboardViewModel(application: Application) : AndroidViewModel(application
         _sendProgress.value = 0f
 
         textStreamJob = viewModelScope.launch {
-            val success = MacKeyMapper.streamTextToMac(
-                text = text,
-                hidManager = hidManager,
-                onProgress = { sent, total ->
-                    _sendProgress.value = if (total > 0) sent.toFloat() / total else 0f
-                }
-            )
-            _isSendingText.value = false
+            var success = false
+            try {
+                success = MacKeyMapper.streamTextToMac(
+                    text = text,
+                    hidManager = hidManager,
+                    onProgress = { sent, total ->
+                        _sendProgress.value = if (total > 0) sent.toFloat() / total else 0f
+                    }
+                )
+            } finally {
+                _isSendingText.value = false
+                textStreamJob = null
+            }
             onFinished(success)
+        }
+    }
+
+    /**
+     * Computes longest common prefix between previous and current text and streams
+     * only the minimal backspaces + new characters for Live Type mode.
+     */
+    fun sendLiveTextDiff(previous: String, current: String) {
+        val prev = previous.replace("\r", "")
+        val curr = current.replace("\r", "")
+
+        val minLen = minOf(prev.length, curr.length)
+        var prefix = 0
+        while (prefix < minLen && prev[prefix] == curr[prefix]) {
+            prefix++
+        }
+        // Do not split a UTF-16 surrogate pair at the diff boundary
+        if (prefix > 0 && prefix < prev.length &&
+            Character.isLowSurrogate(prev[prefix]) &&
+            Character.isHighSurrogate(prev[prefix - 1])
+        ) {
+            prefix--
+        }
+
+        val deletions = prev.codePointCount(prefix, prev.length)
+        val insertions = curr.substring(prefix)
+
+        if (deletions > 0) {
+            hidManager.sendBackspaces(deletions)
+        }
+        if (insertions.isNotEmpty()) {
+            hidManager.sendTextImmediate(insertions)
         }
     }
 
@@ -211,9 +272,14 @@ class KeyboardViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun clearAllModifiers() {
+        heldKeys.clear()
         _latchedModifiers.value = HidConstants.MODIFIER_NONE
         _lockedModifiers.value = HidConstants.MODIFIER_NONE
         hidManager.releaseAllKeys()
+    }
+
+    fun refreshBondedDevices() {
+        hidManager.refreshBondedDevices()
     }
 
     override fun onCleared() {
@@ -221,4 +287,3 @@ class KeyboardViewModel(application: Application) : AndroidViewModel(application
         hidManager.destroy()
     }
 }
-

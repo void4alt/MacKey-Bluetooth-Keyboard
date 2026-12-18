@@ -82,6 +82,64 @@ object MacKeyMapper {
     }
 
     /**
+     * Resolves a character to its corresponding HID keycode (ignoring shift/modifiers),
+     * used for building custom keyboard shortcuts. Returns null for unsupported characters.
+     */
+    fun shortcutCharToKeycode(ch: Char): Byte? {
+        return when (ch) {
+            in 'a'..'z' -> (HidConstants.KEY_A + (ch - 'a')).toByte()
+            in 'A'..'Z' -> (HidConstants.KEY_A + (ch - 'A')).toByte()
+
+            '1' -> HidConstants.KEY_1
+            '2' -> HidConstants.KEY_2
+            '3' -> HidConstants.KEY_3
+            '4' -> HidConstants.KEY_4
+            '5' -> HidConstants.KEY_5
+            '6' -> HidConstants.KEY_6
+            '7' -> HidConstants.KEY_7
+            '8' -> HidConstants.KEY_8
+            '9' -> HidConstants.KEY_9
+            '0' -> HidConstants.KEY_0
+
+            ' ' -> HidConstants.KEY_SPACE
+            '\n' -> HidConstants.KEY_RETURN
+            '\t' -> HidConstants.KEY_TAB
+
+            '-' -> HidConstants.KEY_MINUS
+            '=' -> HidConstants.KEY_EQUAL
+            '[' -> HidConstants.KEY_LEFTBRACE
+            ']' -> HidConstants.KEY_RIGHTBRACE
+            '\\' -> HidConstants.KEY_BACKSLASH
+            ';' -> HidConstants.KEY_SEMICOLON
+            '\'' -> HidConstants.KEY_APOSTROPHE
+            '`' -> HidConstants.KEY_GRAVE
+            ',' -> HidConstants.KEY_COMMA
+            '.' -> HidConstants.KEY_DOT
+            '/' -> HidConstants.KEY_SLASH
+
+            else -> null
+        }
+    }
+
+    /**
+     * Packs a standard 8-byte USB HID Keyboard Input Report (modifier, reserved, 6 key slots).
+     */
+    fun packKeyboardReport(modifier: Byte, activeKeys: Collection<Byte>): ByteArray {
+        val report = ByteArray(8)
+        report[0] = modifier
+        report[1] = 0x00
+        var idx = 0
+        for (key in activeKeys) {
+            if (idx >= 6) break
+            if (key != HidConstants.KEY_NONE) {
+                report[2 + idx] = key
+                idx++
+            }
+        }
+        return report
+    }
+
+    /**
      * Streams text safely over Bluetooth HID interrupt pipe to the Mac.
      * Prevents stuck keys, drops, and character collisions.
      *
@@ -92,25 +150,41 @@ object MacKeyMapper {
         hidManager: HidDeviceManager,
         onProgress: (sent: Int, total: Int) -> Unit = { _, _ -> }
     ): Boolean {
-        val total = text.length
+        val normalized = text.toString().replace("\r\n", "\n").replace("\r", "\n")
+        val total = normalized.length
         if (total == 0) return true
 
+        var prevKeycode: Byte = HidConstants.KEY_NONE
+        var prevModifier: Byte = HidConstants.MODIFIER_NONE
+
         for (i in 0 until total) {
-            if (!coroutineContext.isActive) return false
+            if (!coroutineContext.isActive || !hidManager.isConnected()) return false
 
-            val char = text[i]
-            // Skip carriage returns, only process newlines
-            if (char == '\r') continue
-
+            val char = normalized[i]
             val stroke = charToKeyStroke(char)
             if (stroke != null) {
-                // Key Down
-                hidManager.sendKeyDown(stroke.modifier, stroke.keycode)
-                delay(6L) // Fast down
+                if (prevKeycode != HidConstants.KEY_NONE &&
+                    (stroke.keycode == prevKeycode || stroke.modifier != prevModifier)
+                ) {
+                    delay(8L)
+                }
 
-                // Key Up
-                hidManager.sendKeyUp(0x00)
-                delay(6L) // Fast release interval
+                val downOk = hidManager.sendKeyboardReportAwait(stroke.modifier, byteArrayOf(stroke.keycode))
+                if (!downOk) {
+                    hidManager.releaseAllKeys()
+                    return false
+                }
+                delay(4L)
+
+                val upOk = hidManager.sendKeyboardReportAwait(HidConstants.MODIFIER_NONE, ByteArray(0))
+                if (!upOk) {
+                    hidManager.releaseAllKeys()
+                    return false
+                }
+                delay(4L)
+
+                prevKeycode = stroke.keycode
+                prevModifier = stroke.modifier
             }
 
             onProgress(i + 1, total)

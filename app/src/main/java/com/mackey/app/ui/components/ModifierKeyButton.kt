@@ -1,12 +1,10 @@
 package com.mackey.app.ui.components
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,30 +17,35 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.mackey.app.ui.theme.MacDarkKey
+import com.mackey.app.ui.theme.MacBlueAccent
 import com.mackey.app.ui.theme.MacDarkKeyBorder
-import com.mackey.app.ui.theme.MacLightKey
+import com.mackey.app.ui.theme.MacDarkKeySpecial
 import com.mackey.app.ui.theme.MacLightKeyBorder
+import com.mackey.app.ui.theme.MacLightKeySpecial
+import com.mackey.app.ui.theme.MacLightTextPrimary
+
+private val ModKeyShape = RoundedCornerShape(8.dp)
 
 /**
  * Modifier key component for Mac:
  * Supports Command (⌘), Option (⌥), Control (⌃), Shift (⇧), Fn
  *
- * Visual indicator with RGB Aura:
- * - Inactive: standard key background with subtle RGB perimeter
- * - Latched (single tap): Glowing neon border + active pulse (applies to next keystroke)
- * - Locked (double tap): Solid radiant RGB fill with white text & glow aura
+ * States:
+ * - Off: standard special keycap with subtle border
+ * - Latched (single tap): outlined accent border + indicator dot + soft tint
+ * - Locked (double tap): solid accent fill + high-contrast foreground text
  */
 @Composable
 fun ModifierKeyButton(
@@ -54,87 +57,90 @@ fun ModifierKeyButton(
     modifier: Modifier = Modifier,
     height: Dp = 44.dp,
     isDark: Boolean = true,
-    rgbEnabled: Boolean = true,
-    rgbGlowColor: Color = Color(0xFF00F5FF)
+    rgbEnabled: Boolean = false,
+    rgbGlowColor: Color = MacBlueAccent
 ) {
-    val scale by animateFloatAsState(targetValue = if (isLocked) 0.94f else 1.0f, label = "mod_scale")
+    val currentOnToggle by rememberUpdatedState(onToggle)
+    val accent = if (rgbEnabled) rgbGlowColor else MacBlueAccent
 
-    val glowElevation by animateDpAsState(
-        targetValue = if ((isLocked || isLatched) && rgbEnabled) 8.dp else 2.dp,
-        label = "mod_glow_elevation"
-    )
+    val backgroundColor = when {
+        isLocked -> accent
+        isLatched -> accent.copy(alpha = 0.18f)
+        isDark -> MacDarkKeySpecial
+        else -> MacLightKeySpecial
+    }
 
-    val backgroundColor by animateColorAsState(
-        targetValue = when {
-            isLocked -> rgbGlowColor
-            isLatched -> rgbGlowColor.copy(alpha = 0.28f)
-            rgbEnabled -> if (isDark) Color(0xFF1E1E26) else Color(0xFFF2F2F7)
-            else -> if (isDark) MacDarkKey else MacLightKey
-        },
-        label = "mod_bg"
-    )
+    val borderColor = when {
+        isLocked || isLatched -> accent
+        rgbEnabled -> accent.copy(alpha = 0.40f)
+        isDark -> MacDarkKeyBorder
+        else -> MacLightKeyBorder
+    }
 
-    val borderColor by animateColorAsState(
-        targetValue = when {
-            isLocked -> rgbGlowColor
-            isLatched -> rgbGlowColor
-            rgbEnabled -> rgbGlowColor.copy(alpha = 0.5f)
-            else -> if (isDark) MacDarkKeyBorder else MacLightKeyBorder
-        },
-        label = "mod_border"
-    )
+    val lockedForeground = if (accent.luminance() > 0.5f) MacLightTextPrimary else Color.White
 
-    val textColor = when {
-        isLocked -> Color.White
-        isLatched -> if (rgbEnabled) rgbGlowColor else MaterialTheme.colorScheme.primary
+    val symbolColor = when {
+        isLocked -> lockedForeground
+        isLatched -> accent
         else -> MaterialTheme.colorScheme.onSurface
+    }
+
+    val labelColor = when {
+        isLocked -> lockedForeground.copy(alpha = 0.9f)
+        isLatched -> accent
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     Box(
         modifier = modifier
             .padding(horizontal = 1.5.dp, vertical = 2.dp)
             .height(height)
-            .scale(scale)
-            .shadow(
-                elevation = glowElevation,
-                shape = RoundedCornerShape(8.dp),
-                ambientColor = if (rgbEnabled) rgbGlowColor else Color.Black,
-                spotColor = if (rgbEnabled) rgbGlowColor else Color.Black
-            )
-            .clip(RoundedCornerShape(8.dp))
-            .border(if (isLatched || isLocked) 1.8.dp else 0.8.dp, borderColor, RoundedCornerShape(8.dp))
+            .graphicsLayer {
+                val s = if (isLocked) 0.95f else 1.0f
+                scaleX = s
+                scaleY = s
+            }
+            .clip(ModKeyShape)
+            .border(if (isLatched || isLocked) 1.4.dp else 0.8.dp, borderColor, ModKeyShape)
             .background(backgroundColor)
             .pointerInput(Unit) {
-                // Instant zero-latency tap trigger
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume()
-                    onToggle()
+                    currentOnToggle()
                 }
             },
         contentAlignment = Alignment.Center
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.fillMaxSize().padding(vertical = 4.dp)
+            verticalArrangement = Arrangement.Center,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(vertical = 2.dp)
         ) {
             Text(
                 text = symbol,
                 fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-                color = textColor,
-                lineHeight = 15.sp
-            )
-            Text(
-                text = label,
-                fontSize = 9.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = if (isLocked) Color.White.copy(alpha = 0.9f) else MaterialTheme.colorScheme.onSurfaceVariant,
-                lineHeight = 10.sp
+                color = symbolColor,
+                lineHeight = 15.sp,
+                maxLines = 1,
+                softWrap = false
             )
+            if (label.isNotEmpty()) {
+                Text(
+                    text = label,
+                    fontSize = 8.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = labelColor,
+                    lineHeight = 10.sp,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
         }
 
-        // Dot indicator for latched / locked state
         if (isLatched || isLocked) {
             Box(
                 modifier = Modifier
@@ -142,7 +148,7 @@ fun ModifierKeyButton(
                     .padding(top = 4.dp, end = 4.dp)
                     .size(5.dp)
                     .clip(CircleShape)
-                    .background(if (isLocked) Color.White else rgbGlowColor)
+                    .background(if (isLocked) lockedForeground else accent)
             )
         }
     }

@@ -36,8 +36,10 @@ fun SettingsScreen(
 ) {
     val isDark by settingsViewModel.isDarkMode.collectAsState()
     val hapticEnabled by settingsViewModel.hapticEnabled.collectAsState()
+    val hapticStrength by settingsViewModel.hapticStrength.collectAsState()
     val keyScale by settingsViewModel.keySizeScale.collectAsState()
     val rgbEnabled by settingsViewModel.rgbEnabled.collectAsState()
+    val liveTypeEnabled by settingsViewModel.liveTypeEnabled.collectAsState()
 
     LazyColumn(
         modifier = Modifier
@@ -175,9 +177,9 @@ fun SettingsScreen(
                     if (hapticEnabled) {
                         Text("Intensity:", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(selected = true, onClick = { settingsViewModel.setHapticStrength(1) }, label = { Text("Light") })
-                            FilterChip(selected = false, onClick = { settingsViewModel.setHapticStrength(2) }, label = { Text("Medium") })
-                            FilterChip(selected = false, onClick = { settingsViewModel.setHapticStrength(3) }, label = { Text("Crisp") })
+                            FilterChip(selected = hapticStrength == 1, onClick = { settingsViewModel.setHapticStrength(1) }, label = { Text("Light") })
+                            FilterChip(selected = hapticStrength == 2, onClick = { settingsViewModel.setHapticStrength(2) }, label = { Text("Medium") })
+                            FilterChip(selected = hapticStrength == 3, onClick = { settingsViewModel.setHapticStrength(3) }, label = { Text("Crisp") })
                         }
                     }
                 }
@@ -223,6 +225,46 @@ fun SettingsScreen(
                         Text("Compact (85%)", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text("Default (100%)", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text("Large (125%)", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+
+        // Text Input Mode
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Text Input Mode",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Live Type by Default", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Text("Stream edits immediately to Mac instead of batching", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+
+                        Switch(
+                            checked = liveTypeEnabled,
+                            onCheckedChange = { settingsViewModel.setLiveTypeEnabled(it) },
+                            colors = SwitchDefaults.colors(checkedThumbColor = MacBlueAccent)
+                        )
                     }
                 }
             }

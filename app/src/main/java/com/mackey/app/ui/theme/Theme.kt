@@ -4,13 +4,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
 
 private val DarkColorScheme = darkColorScheme(
     primary = MacBlueAccent,
     background = MacDarkBackground,
     surface = MacDarkSurface,
     surfaceVariant = MacDarkSurfaceVariant,
-    onPrimary = MacDarkTextPrimary,
+    onPrimary = Color.White,
     onBackground = MacDarkTextPrimary,
     onSurface = MacDarkTextPrimary,
     onSurfaceVariant = MacDarkTextSecondary
@@ -21,7 +22,7 @@ private val LightColorScheme = lightColorScheme(
     background = MacLightBackground,
     surface = MacLightSurface,
     surfaceVariant = MacLightSurfaceVariant,
-    onPrimary = MacLightTextPrimary,
+    onPrimary = Color.White,
     onBackground = MacLightTextPrimary,
     onSurface = MacLightTextPrimary,
     onSurfaceVariant = MacLightTextSecondary
@@ -40,4 +41,3 @@ fun MacKeyTheme(
         content = content
     )
 }
-

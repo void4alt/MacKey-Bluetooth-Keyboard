@@ -10,10 +10,15 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.graphics.toArgb
+import androidx.core.view.WindowCompat
 import com.mackey.app.ui.screens.MainScreen
+import com.mackey.app.ui.theme.MacDarkBackground
 import com.mackey.app.ui.theme.MacKeyTheme
+import com.mackey.app.ui.theme.MacLightBackground
 import com.mackey.app.viewmodel.KeyboardViewModel
 import com.mackey.app.viewmodel.SettingsViewModel
 
@@ -24,15 +29,26 @@ class MainActivity : ComponentActivity() {
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { _ ->
-        // Permissions updated, re-initialize Bluetooth HID proxy
-        keyboardViewModel.hidManager.initialize()
+    ) { results ->
+        // Permissions updated, safely initialize Bluetooth HID proxy
+        try {
+            keyboardViewModel.hidManager.initialize()
+        } catch (_: SecurityException) {
+        }
+
+        // Sequentially prompt to enable Bluetooth only after permissions are granted
+        if (results.values.all { it }) {
+            requestEnableBluetooth()
+        }
     }
 
     private val bluetoothEnableLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { _ ->
-        keyboardViewModel.hidManager.initialize()
+        try {
+            keyboardViewModel.hidManager.initialize()
+        } catch (_: SecurityException) {
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -46,46 +62,68 @@ class MainActivity : ComponentActivity() {
         setContent {
             val isDark by settingsViewModel.isDarkMode.collectAsState()
 
+            SideEffect {
+                val barColor = (if (isDark) MacDarkBackground else MacLightBackground).toArgb()
+                @Suppress("DEPRECATION")
+                window.statusBarColor = barColor
+                @Suppress("DEPRECATION")
+                window.navigationBarColor = barColor
+                val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+                insetsController.isAppearanceLightStatusBars = !isDark
+                insetsController.isAppearanceLightNavigationBars = !isDark
+            }
+
             MacKeyTheme(darkTheme = isDark) {
                 MainScreen(
                     keyboardViewModel = keyboardViewModel,
-                    settingsViewModel = settingsViewModel
+                    settingsViewModel = settingsViewModel,
+                    onRequestPermissions = { requestBluetoothPermissions() },
+                    onEnableBluetooth = { requestEnableBluetooth() }
                 )
             }
         }
     }
 
     private fun requestBluetoothPermissions() {
-        val permissions = mutableListOf<String>()
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            permissions.add(Manifest.permission.BLUETOOTH_CONNECT)
-            permissions.add(Manifest.permission.BLUETOOTH_ADVERTISE)
-            permissions.add(Manifest.permission.BLUETOOTH_SCAN)
+        val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+                Manifest.permission.BLUETOOTH_SCAN
+            )
         } else {
-            permissions.add(Manifest.permission.BLUETOOTH)
-            permissions.add(Manifest.permission.BLUETOOTH_ADMIN)
-            permissions.add(Manifest.permission.ACCESS_FINE_LOCATION)
+            arrayOf(
+                Manifest.permission.BLUETOOTH,
+                Manifest.permission.BLUETOOTH_ADMIN,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            )
         }
 
-        permissionLauncher.launch(permissions.toTypedArray())
+        permissionLauncher.launch(permissions)
+    }
 
-        val adapter = keyboardViewModel.hidManager.bluetoothAdapter
-        if (adapter != null && !adapter.isEnabled) {
-            val enableBtIntent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
-            bluetoothEnableLauncher.launch(enableBtIntent)
+    private fun requestEnableBluetooth() {
+        val adapter = keyboardViewModel.hidManager.bluetoothAdapter ?: return
+        try {
+            if (!adapter.isEnabled) {
+                val enableBtIntent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
+                bluetoothEnableLauncher.launch(enableBtIntent)
+            }
+        } catch (_: SecurityException) {
         }
     }
 
     override fun onResume() {
         super.onResume()
-        keyboardViewModel.hidManager.initialize()
+        try {
+            keyboardViewModel.hidManager.initialize()
+        } catch (_: SecurityException) {
+        }
     }
 
     override fun onPause() {
         super.onPause()
-        // Release any held keys when app goes into background
-        keyboardViewModel.hidManager.releaseAllKeys()
+        // Release any held keys and clear modifiers when app goes into background
+        keyboardViewModel.clearAllModifiers()
     }
 }
-

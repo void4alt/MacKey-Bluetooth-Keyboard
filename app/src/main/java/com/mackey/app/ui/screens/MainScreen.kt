@@ -1,5 +1,7 @@
 package com.mackey.app.ui.screens
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
@@ -37,7 +39,9 @@ enum class NavigationTab(val label: String) {
 @Composable
 fun MainScreen(
     keyboardViewModel: KeyboardViewModel,
-    settingsViewModel: SettingsViewModel
+    settingsViewModel: SettingsViewModel,
+    onRequestPermissions: () -> Unit = {},
+    onEnableBluetooth: () -> Unit = {}
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(NavigationTab.KEYBOARD.ordinal) }
 
@@ -45,7 +49,7 @@ fun MainScreen(
         bottomBar = {
             NavigationBar(
                 containerColor = MaterialTheme.colorScheme.surface,
-                tonalElevation = 6.dp
+                tonalElevation = 4.dp
             ) {
                 NavigationTab.entries.forEachIndexed { index, tab ->
                     NavigationBarItem(
@@ -64,6 +68,8 @@ fun MainScreen(
                         colors = NavigationBarItemDefaults.colors(
                             selectedIconColor = MacBlueAccent,
                             selectedTextColor = MacBlueAccent,
+                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
                             indicatorColor = MaterialTheme.colorScheme.surfaceVariant
                         )
                     )
@@ -71,7 +77,11 @@ fun MainScreen(
             }
         }
     ) { innerPadding ->
-        androidx.compose.foundation.layout.Box(modifier = Modifier.padding(innerPadding)) {
+        Box(
+            modifier = Modifier
+                .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
+        ) {
             when (NavigationTab.entries[selectedTab]) {
                 NavigationTab.KEYBOARD -> KeyboardScreen(
                     keyboardViewModel = keyboardViewModel,
@@ -80,6 +90,7 @@ fun MainScreen(
                 )
                 NavigationTab.TEXT_MODE -> TextInputScreen(
                     keyboardViewModel = keyboardViewModel,
+                    settingsViewModel = settingsViewModel,
                     onNavigateToConnection = { selectedTab = NavigationTab.CONNECTION.ordinal }
                 )
                 NavigationTab.SHORTCUTS -> ShortcutsScreen(
@@ -88,7 +99,9 @@ fun MainScreen(
                     onNavigateToConnection = { selectedTab = NavigationTab.CONNECTION.ordinal }
                 )
                 NavigationTab.CONNECTION -> ConnectionScreen(
-                    keyboardViewModel = keyboardViewModel
+                    keyboardViewModel = keyboardViewModel,
+                    onRequestPermissions = onRequestPermissions,
+                    onEnableBluetooth = onEnableBluetooth
                 )
                 NavigationTab.SETTINGS -> SettingsScreen(
                     settingsViewModel = settingsViewModel

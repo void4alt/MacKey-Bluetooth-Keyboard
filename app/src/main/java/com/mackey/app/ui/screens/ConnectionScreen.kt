@@ -28,10 +28,12 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -50,11 +52,21 @@ import com.mackey.app.viewmodel.KeyboardViewModel
 
 @Composable
 fun ConnectionScreen(
-    keyboardViewModel: KeyboardViewModel
+    keyboardViewModel: KeyboardViewModel,
+    onRequestPermissions: () -> Unit = {},
+    onEnableBluetooth: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val connectionState by keyboardViewModel.connectionState.collectAsState()
-    val bondedDevices = keyboardViewModel.hidManager.getBondedDevices()
+    val bondedDevices by keyboardViewModel.bondedDevices.collectAsState()
+
+    LaunchedEffect(Unit) {
+        keyboardViewModel.refreshBondedDevices()
+    }
+
+    val connectedAddress = (connectionState as? ConnectionState.Connected)?.let {
+        safeDeviceAddress(it.device)
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -118,62 +130,110 @@ fun ConnectionScreen(
                         }
                     }
 
-                    if (connectionState is ConnectionState.Connected) {
-                        val dev = (connectionState as ConnectionState.Connected).device
-                        val devName = try { dev.name ?: "MacBook" } catch (_: SecurityException) { "MacBook" }
-                        val devAddr = dev.address
+                    when (val state = connectionState) {
+                        is ConnectionState.Connected -> {
+                            val devName = safeDeviceName(state.device, fallback = "MacBook")
+                            val devAddr = safeDeviceAddress(state.device)
 
-                        Text(
-                            text = "Connected Host: $devName ($devAddr)",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                            Text(
+                                text = "Connected Host: $devName ($devAddr)",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
 
-                        Button(
-                            onClick = { keyboardViewModel.hidManager.disconnect() },
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = ButtonDefaults.buttonColors(containerColor = MacRed),
-                            shape = RoundedCornerShape(8.dp)
-                        ) {
-                            Text("Disconnect from Mac", fontWeight = FontWeight.Bold)
-                        }
-                    } else {
-                        Text(
-                            text = "Connect directly to your MacBook using real Bluetooth HID keyboard profile. No internet, Wi-Fi, or software on Mac required.",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            // Make Discoverable Button
                             Button(
-                                onClick = {
-                                    val discoverableIntent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
-                                        putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
-                                    }
-                                    if (context is Activity) {
-                                        context.startActivity(discoverableIntent)
-                                    }
-                                },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(8.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = MacBlueAccent)
-                            ) {
-                                Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.padding(end = 4.dp))
-                                Text("Make Discoverable", fontSize = 12.sp)
-                            }
-
-                            // Re-initialize button
-                            OutlinedButton(
-                                onClick = { keyboardViewModel.hidManager.initialize() },
-                                modifier = Modifier.weight(1f),
+                                onClick = { keyboardViewModel.hidManager.disconnect() },
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = ButtonDefaults.buttonColors(containerColor = MacRed),
                                 shape = RoundedCornerShape(8.dp)
                             ) {
-                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.padding(end = 4.dp))
-                                Text("Restart HID", fontSize = 12.sp)
+                                Text("Disconnect from Mac", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        is ConnectionState.BluetoothDisabled -> {
+                            Text(
+                                text = "Bluetooth is turned off. Enable Bluetooth to connect to your Mac.",
+                                fontSize = 12.sp,
+                                color = MacRed
+                            )
+                            Button(
+                                onClick = onEnableBluetooth,
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = ButtonDefaults.buttonColors(containerColor = MacBlueAccent),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text("Turn On Bluetooth", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        is ConnectionState.PermissionDenied -> {
+                            Text(
+                                text = "Bluetooth permissions are required to discover and connect to your Mac.",
+                                fontSize = 12.sp,
+                                color = MacRed
+                            )
+                            Button(
+                                onClick = onRequestPermissions,
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = ButtonDefaults.buttonColors(containerColor = MacBlueAccent),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text("Grant Permissions", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        is ConnectionState.NotSupported -> {
+                            Text(
+                                text = "This device does not support the Bluetooth HID Device profile required to act as a wireless Mac keyboard.",
+                                fontSize = 12.sp,
+                                color = MacRed
+                            )
+                        }
+                        else -> {
+                            if (state is ConnectionState.Error) {
+                                Text(
+                                    text = state.message,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MacRed
+                                )
+                            } else {
+                                Text(
+                                    text = "Connect directly to your MacBook using real Bluetooth HID keyboard profile. No internet, Wi-Fi, or software on Mac required.",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                // Make Discoverable Button
+                                Button(
+                                    onClick = {
+                                        val discoverableIntent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
+                                            putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
+                                        }
+                                        if (context is Activity) {
+                                            context.startActivity(discoverableIntent)
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(8.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = MacBlueAccent)
+                                ) {
+                                    Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.padding(end = 4.dp))
+                                    Text("Make Discoverable", fontSize = 12.sp)
+                                }
+
+                                // Re-initialize button
+                                OutlinedButton(
+                                    onClick = { keyboardViewModel.hidManager.initialize() },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.padding(end = 4.dp))
+                                    Text("Restart HID", fontSize = 12.sp)
+                                }
                             }
                         }
                     }
@@ -183,12 +243,26 @@ fun ConnectionScreen(
 
         // Paired Mac Devices Section
         item {
-            Text(
-                text = "Paired Devices",
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onBackground
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Paired Devices",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+
+                IconButton(onClick = { keyboardViewModel.refreshBondedDevices() }) {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = "Refresh Paired Devices",
+                        tint = MacBlueAccent
+                    )
+                }
+            }
         }
 
         if (bondedDevices.isEmpty()) {
@@ -207,9 +281,10 @@ fun ConnectionScreen(
                 }
             }
         } else {
-            items(bondedDevices) { device ->
-                val name = try { device.name ?: "Unknown Device" } catch (_: SecurityException) { "Unknown Device" }
-                val address = device.address
+            items(bondedDevices, key = { safeDeviceAddress(it) }) { device ->
+                val name = safeDeviceName(device, fallback = "Unknown Device")
+                val address = safeDeviceAddress(device)
+                val isDeviceConnected = connectedAddress != null && connectedAddress == address
 
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -223,17 +298,44 @@ fun ConnectionScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
-                            Text(text = name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(text = name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                if (isDeviceConnected) {
+                                    Text(
+                                        text = "Connected",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MacGreen,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(MacGreen.copy(alpha = 0.15f))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
                             Text(text = address, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
 
-                        Button(
-                            onClick = { keyboardViewModel.hidManager.connect(device) },
-                            shape = RoundedCornerShape(6.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = MacBlueAccent)
-                        ) {
-                            Text("Connect", fontSize = 11.sp)
+                        if (isDeviceConnected) {
+                            Button(
+                                onClick = { keyboardViewModel.hidManager.disconnect() },
+                                shape = RoundedCornerShape(6.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = MacRed)
+                            ) {
+                                Text("Disconnect", fontSize = 11.sp)
+                            }
+                        } else {
+                            Button(
+                                onClick = { keyboardViewModel.hidManager.connect(device) },
+                                shape = RoundedCornerShape(6.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = MacBlueAccent)
+                            ) {
+                                Text("Connect", fontSize = 11.sp)
+                            }
                         }
                     }
                 }
@@ -306,7 +408,7 @@ fun ConnectionScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = "• Keystrokes Not Appearing: Ensure your phone has Bluetooth turned on and the status above displays 'Connected'. Tap the 'Clear ⌘/⌥' button if modifier keys were held down.",
+                        text = "• Keystrokes Not Appearing: Ensure your phone has Bluetooth turned on and the status above displays 'Connected'. Tap the 'Reset ⌘/⌥' button if modifier keys were held down.",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -322,6 +424,22 @@ fun ConnectionScreen(
         item {
             Spacer(modifier = Modifier.height(24.dp))
         }
+    }
+}
+
+private fun safeDeviceName(device: BluetoothDevice, fallback: String): String {
+    return try {
+        device.name ?: fallback
+    } catch (_: SecurityException) {
+        fallback
+    }
+}
+
+private fun safeDeviceAddress(device: BluetoothDevice): String {
+    return try {
+        device.address ?: "Unknown Address"
+    } catch (_: SecurityException) {
+        "Unknown Address"
     }
 }
 
