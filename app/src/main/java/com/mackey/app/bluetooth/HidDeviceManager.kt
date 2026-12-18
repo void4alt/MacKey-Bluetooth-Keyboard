@@ -285,11 +285,11 @@ class HidDeviceManager(private val context: Context) {
         )
 
         val qosSettings = BluetoothHidDeviceAppQosSettings(
-            BluetoothHidDeviceAppQosSettings.SERVICE_BEST_EFFORT,
+            BluetoothHidDeviceAppQosSettings.SERVICE_GUARANTEED,
             800,
             9,
             0,
-            10000,
+            2000,
             -1
         )
 

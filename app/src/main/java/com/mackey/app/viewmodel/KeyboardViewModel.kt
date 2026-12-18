@@ -79,8 +79,8 @@ class KeyboardViewModel(application: Application) : AndroidViewModel(application
 
     fun toggleCapsLock(hapticEnabled: Boolean = true, hapticStrength: Int = 2) {
         _capsLockState.value = !_capsLockState.value
-        triggerHaptic(hapticEnabled, hapticStrength)
         hidManager.sendKeyStroke(HidConstants.MODIFIER_NONE, HidConstants.KEY_CAPSLOCK, holdMs = 40L)
+        triggerHaptic(hapticEnabled, hapticStrength)
     }
 
     fun triggerHaptic(enabled: Boolean = true, strength: Int = 1) {
@@ -114,10 +114,8 @@ class KeyboardViewModel(application: Application) : AndroidViewModel(application
      * accidentally apply the latched modifier to subsequent keys.
      */
     fun onKeyDown(key: KeyItem, hapticEnabled: Boolean = true, hapticStrength: Int = 1) {
-        triggerHaptic(hapticEnabled, hapticStrength)
-
         if (key.type == KeyType.MODIFIER) {
-            handleModifierTap(key.modifierBit, hapticEnabled = false, hapticStrength = hapticStrength)
+            handleModifierTap(key.modifierBit, hapticEnabled = hapticEnabled, hapticStrength = hapticStrength)
             return
         }
 
@@ -129,6 +127,7 @@ class KeyboardViewModel(application: Application) : AndroidViewModel(application
                 _latchedModifiers.value = HidConstants.MODIFIER_NONE
             }
         }
+        triggerHaptic(hapticEnabled, hapticStrength)
     }
 
     /**
@@ -160,8 +159,6 @@ class KeyboardViewModel(application: Application) : AndroidViewModel(application
      * - If off, latch it.
      */
     fun handleModifierTap(modifierBit: Byte, hapticEnabled: Boolean = true, hapticStrength: Int = 1) {
-        triggerHaptic(hapticEnabled, hapticStrength)
-
         val isLocked = (_lockedModifiers.value.toInt() and modifierBit.toInt()) != 0
         val isLatched = (_latchedModifiers.value.toInt() and modifierBit.toInt()) != 0
 
@@ -181,6 +178,7 @@ class KeyboardViewModel(application: Application) : AndroidViewModel(application
 
         val currentMod = (_latchedModifiers.value.toInt() or _lockedModifiers.value.toInt()).toByte()
         hidManager.sendModifierUpdate(currentMod)
+        triggerHaptic(hapticEnabled, hapticStrength)
     }
 
     fun toggleFn(hapticEnabled: Boolean = true, hapticStrength: Int = 1) {
@@ -192,17 +190,17 @@ class KeyboardViewModel(application: Application) : AndroidViewModel(application
      * Executes a Mac shortcut atomically.
      */
     fun triggerShortcut(shortcut: ShortcutItem, hapticEnabled: Boolean = true, hapticStrength: Int = 2) {
-        triggerHaptic(hapticEnabled, hapticStrength)
         hidManager.sendKeyStroke(shortcut.modifierMask, shortcut.keycode)
         _latchedModifiers.value = HidConstants.MODIFIER_NONE
+        triggerHaptic(hapticEnabled, hapticStrength)
     }
 
     /**
      * Executes a consumer key (Volume, Brightness, Play/Pause).
      */
     fun triggerConsumerKey(consumerMask: Short, hapticEnabled: Boolean = true, hapticStrength: Int = 1) {
-        triggerHaptic(hapticEnabled, hapticStrength)
         hidManager.sendConsumerKey(consumerMask)
+        triggerHaptic(hapticEnabled, hapticStrength)
     }
 
     /**
