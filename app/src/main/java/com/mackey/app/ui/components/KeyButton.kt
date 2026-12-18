@@ -2,8 +2,6 @@ package com.mackey.app.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +25,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -118,32 +119,46 @@ fun KeyButton(
         modifier = modifier
             .height(height + 4.dp)
             .pointerInput(key.keycode, key.type, autoRepeat) {
-                awaitEachGesture {
+                awaitPointerEventScope {
+                    var activePointerId: PointerId? = null
                     var repeatJob: Job? = null
                     try {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        down.consume()
-                        isPressed = true
-                        currentOnDown(currentKey)
-
-                        if (autoRepeat) {
-                            repeatJob = coroutineScope.launch {
-                                delay(320L)
-                                while (isActive) {
-                                    currentOnRepeat(currentKey)
-                                    delay(45L)
-                                }
-                            }
-                        }
-
-                        val pointerId = down.id
                         while (true) {
                             val event = awaitPointerEvent()
-                            val change = event.changes.find { it.id == pointerId }
-                            if (change == null || !change.pressed) {
-                                break
+                            if (activePointerId == null) {
+                                val down = event.changes.firstOrNull { it.changedToDownIgnoreConsumed() }
+                                if (down != null) {
+                                    activePointerId = down.id
+                                    down.consume()
+                                    isPressed = true
+                                    currentOnDown(currentKey)
+
+                                    if (autoRepeat) {
+                                        repeatJob?.cancel()
+                                        repeatJob = coroutineScope.launch {
+                                            delay(320L)
+                                            while (isActive) {
+                                                currentOnRepeat(currentKey)
+                                                delay(45L)
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                val tracked = event.changes.firstOrNull { it.id == activePointerId }
+                                if (tracked == null || !tracked.pressed || tracked.changedToUpIgnoreConsumed()) {
+                                    repeatJob?.cancel()
+                                    repeatJob = null
+                                    activePointerId = null
+                                    isPressed = false
+                                    if (tracked != null) {
+                                        tracked.consume()
+                                    }
+                                    currentOnUp(currentKey)
+                                } else {
+                                    tracked.consume()
+                                }
                             }
-                            change.consume()
                         }
                     } finally {
                         repeatJob?.cancel()
@@ -156,7 +171,7 @@ fun KeyButton(
             }
             .padding(horizontal = 1.5.dp, vertical = 2.dp)
             .graphicsLayer {
-                val s = if (isPressed) 0.94f else 1.0f
+                val s = if (isPressed) 0.92f else 1.0f
                 scaleX = s
                 scaleY = s
             }

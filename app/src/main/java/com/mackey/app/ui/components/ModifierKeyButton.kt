@@ -2,8 +2,6 @@ package com.mackey.app.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +22,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -104,10 +103,15 @@ fun ModifierKeyButton(
             .border(if (isLatched || isLocked) 1.4.dp else 0.8.dp, borderColor, ModKeyShape)
             .background(backgroundColor)
             .pointerInput(Unit) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    down.consume()
-                    currentOnToggle()
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val downChanges = event.changes.filter { it.changedToDownIgnoreConsumed() }
+                        if (downChanges.isNotEmpty()) {
+                            downChanges.forEach { it.consume() }
+                            currentOnToggle()
+                        }
+                    }
                 }
             },
         contentAlignment = Alignment.Center

@@ -452,10 +452,10 @@ class HidDeviceManager(private val context: Context) {
     private suspend fun sendReportWithRetry(reportId: Int, payload: ByteArray): Boolean {
         if (sendReportDirect(reportId, payload)) return true
         if (!isConnected()) return false
-        delay(6L)
+        delay(3L)
         if (sendReportDirect(reportId, payload)) return true
         if (!isConnected()) return false
-        delay(10L)
+        delay(6L)
         return sendReportDirect(reportId, payload)
     }
 
@@ -497,10 +497,10 @@ class HidDeviceManager(private val context: Context) {
     fun sendKeyUp(keycode: Byte, modifier: Byte) {
         commandChannel.trySend {
             val downTime = keyDownTimes.remove(keycode)
-            if (downTime != null) {
+            if (downTime != null && activeKeys.size <= 1) {
                 val elapsed = SystemClock.elapsedRealtime() - downTime
-                if (elapsed < 12L) {
-                    delay(12L - elapsed)
+                if (elapsed < 6L) {
+                    delay(6L - elapsed)
                 }
             }
             activeKeys.remove(keycode)
