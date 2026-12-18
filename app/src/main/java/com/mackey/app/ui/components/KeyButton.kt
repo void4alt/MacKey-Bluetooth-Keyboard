@@ -67,16 +67,17 @@ fun KeyButton(
     onRepeat: (KeyItem) -> Unit = {}
 ) {
     var isPressed by remember { mutableStateOf(false) }
+    val currentKey by rememberUpdatedState(key)
     val currentOnDown by rememberUpdatedState(onDown)
     val currentOnUp by rememberUpdatedState(onUp)
     val currentOnRepeat by rememberUpdatedState(onRepeat)
     val coroutineScope = rememberCoroutineScope()
 
-    DisposableEffect(key) {
+    DisposableEffect(key.keycode, key.type) {
         onDispose {
             if (isPressed) {
                 isPressed = false
-                currentOnUp(key)
+                currentOnUp(currentKey)
             }
         }
     }
@@ -115,30 +116,21 @@ fun KeyButton(
 
     Box(
         modifier = modifier
-            .padding(horizontal = 1.5.dp, vertical = 2.dp)
-            .height(height)
-            .graphicsLayer {
-                val s = if (isPressed) 0.94f else 1.0f
-                scaleX = s
-                scaleY = s
-            }
-            .clip(KeyShape)
-            .border(if (isPressed) 1.dp else 0.8.dp, borderColor, KeyShape)
-            .background(bgColor)
-            .pointerInput(key, autoRepeat) {
+            .height(height + 4.dp)
+            .pointerInput(key.keycode, key.type, autoRepeat) {
                 awaitEachGesture {
                     var repeatJob: Job? = null
                     try {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         down.consume()
                         isPressed = true
-                        currentOnDown(key)
+                        currentOnDown(currentKey)
 
                         if (autoRepeat) {
                             repeatJob = coroutineScope.launch {
                                 delay(320L)
                                 while (isActive) {
-                                    currentOnRepeat(key)
+                                    currentOnRepeat(currentKey)
                                     delay(45L)
                                 }
                             }
@@ -157,11 +149,20 @@ fun KeyButton(
                         repeatJob?.cancel()
                         if (isPressed) {
                             isPressed = false
-                            currentOnUp(key)
+                            currentOnUp(currentKey)
                         }
                     }
                 }
-            },
+            }
+            .padding(horizontal = 1.5.dp, vertical = 2.dp)
+            .graphicsLayer {
+                val s = if (isPressed) 0.94f else 1.0f
+                scaleX = s
+                scaleY = s
+            }
+            .clip(KeyShape)
+            .border(if (isPressed) 1.dp else 0.8.dp, borderColor, KeyShape)
+            .background(bgColor),
         contentAlignment = Alignment.Center
     ) {
         if (key.subLabel != null) {

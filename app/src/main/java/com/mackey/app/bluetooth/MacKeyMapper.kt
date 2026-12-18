@@ -166,7 +166,7 @@ object MacKeyMapper {
                 if (prevKeycode != HidConstants.KEY_NONE &&
                     (stroke.keycode == prevKeycode || stroke.modifier != prevModifier)
                 ) {
-                    delay(8L)
+                    delay(12L)
                 }
 
                 val downOk = hidManager.sendKeyboardReportAwait(stroke.modifier, byteArrayOf(stroke.keycode))
@@ -174,14 +174,14 @@ object MacKeyMapper {
                     hidManager.releaseAllKeys()
                     return false
                 }
-                delay(4L)
+                delay(10L)
 
                 val upOk = hidManager.sendKeyboardReportAwait(HidConstants.MODIFIER_NONE, ByteArray(0))
                 if (!upOk) {
                     hidManager.releaseAllKeys()
                     return false
                 }
-                delay(4L)
+                delay(10L)
 
                 prevKeycode = stroke.keycode
                 prevModifier = stroke.modifier

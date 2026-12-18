@@ -11,6 +11,7 @@ import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
@@ -54,8 +55,9 @@ class HidDeviceManager(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + hidDispatcher)
     private val commandChannel = Channel<suspend () -> Unit>(Channel.UNLIMITED)
 
-    // 6KRO active key set, accessed exclusively from the single-threaded commandChannel consumer
+    // 6KRO active key set & press timestamps, accessed exclusively from the single-threaded commandChannel consumer
     private val activeKeys = LinkedHashSet<Byte>()
+    private val keyDownTimes = HashMap<Byte, Long>()
 
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -447,13 +449,23 @@ class HidDeviceManager(private val context: Context) {
         }
     }
 
+    private suspend fun sendReportWithRetry(reportId: Int, payload: ByteArray): Boolean {
+        if (sendReportDirect(reportId, payload)) return true
+        if (!isConnected()) return false
+        delay(6L)
+        if (sendReportDirect(reportId, payload)) return true
+        if (!isConnected()) return false
+        delay(10L)
+        return sendReportDirect(reportId, payload)
+    }
+
     /**
      * Sends an 8-byte standard keyboard report to the connected Mac via the FIFO queue.
      */
     fun sendKeyboardReport(modifier: Byte, keycodes: ByteArray) {
         val payload = MacKeyMapper.packKeyboardReport(modifier, keycodes.toList())
         commandChannel.trySend {
-            sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), payload)
+            sendReportWithRetry(HidConstants.REPORT_ID_KEYBOARD.toInt(), payload)
         }
     }
 
@@ -466,14 +478,16 @@ class HidDeviceManager(private val context: Context) {
                 if (!activeKeys.contains(keycode) && activeKeys.size >= MAX_KEYS) {
                     val iterator = activeKeys.iterator()
                     if (iterator.hasNext()) {
-                        iterator.next()
+                        val evicted = iterator.next()
                         iterator.remove()
+                        keyDownTimes.remove(evicted)
                     }
                 }
                 activeKeys.add(keycode)
+                keyDownTimes[keycode] = SystemClock.elapsedRealtime()
             }
             val payload = MacKeyMapper.packKeyboardReport(modifier, activeKeys)
-            sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), payload)
+            sendReportWithRetry(HidConstants.REPORT_ID_KEYBOARD.toInt(), payload)
         }
     }
 
@@ -482,9 +496,16 @@ class HidDeviceManager(private val context: Context) {
      */
     fun sendKeyUp(keycode: Byte, modifier: Byte) {
         commandChannel.trySend {
+            val downTime = keyDownTimes.remove(keycode)
+            if (downTime != null) {
+                val elapsed = SystemClock.elapsedRealtime() - downTime
+                if (elapsed < 12L) {
+                    delay(12L - elapsed)
+                }
+            }
             activeKeys.remove(keycode)
             val payload = MacKeyMapper.packKeyboardReport(modifier, activeKeys)
-            sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), payload)
+            sendReportWithRetry(HidConstants.REPORT_ID_KEYBOARD.toInt(), payload)
         }
     }
 
@@ -494,7 +515,7 @@ class HidDeviceManager(private val context: Context) {
     fun sendModifierUpdate(modifier: Byte) {
         commandChannel.trySend {
             val payload = MacKeyMapper.packKeyboardReport(modifier, activeKeys)
-            sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), payload)
+            sendReportWithRetry(HidConstants.REPORT_ID_KEYBOARD.toInt(), payload)
         }
     }
 
@@ -507,34 +528,35 @@ class HidDeviceManager(private val context: Context) {
         commandChannel.trySend {
             try {
                 activeKeys.clear()
+                keyDownTimes.clear()
                 if (modifier != HidConstants.MODIFIER_NONE) {
                     // Step 1: Modifier Down
-                    sendReportDirect(
+                    sendReportWithRetry(
                         HidConstants.REPORT_ID_KEYBOARD.toInt(),
                         MacKeyMapper.packKeyboardReport(modifier, emptyList())
                     )
                     delay(15L)
                     // Step 2: Key Down with Modifier
-                    sendReportDirect(
+                    sendReportWithRetry(
                         HidConstants.REPORT_ID_KEYBOARD.toInt(),
                         MacKeyMapper.packKeyboardReport(modifier, listOf(keycode))
                     )
                     delay(holdMs)
                     // Step 3: Key Up with Modifier held
-                    sendReportDirect(
+                    sendReportWithRetry(
                         HidConstants.REPORT_ID_KEYBOARD.toInt(),
                         MacKeyMapper.packKeyboardReport(modifier, emptyList())
                     )
                     delay(15L)
                     // Step 4: Modifier Up
-                    sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), ByteArray(8))
+                    sendReportWithRetry(HidConstants.REPORT_ID_KEYBOARD.toInt(), ByteArray(8))
                 } else {
-                    sendReportDirect(
+                    sendReportWithRetry(
                         HidConstants.REPORT_ID_KEYBOARD.toInt(),
                         MacKeyMapper.packKeyboardReport(HidConstants.MODIFIER_NONE, listOf(keycode))
                     )
                     delay(holdMs)
-                    sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), ByteArray(8))
+                    sendReportWithRetry(HidConstants.REPORT_ID_KEYBOARD.toInt(), ByteArray(8))
                 }
             } finally {
                 onComplete?.invoke()
@@ -550,6 +572,7 @@ class HidDeviceManager(private val context: Context) {
         val snapshot = text.toString()
         commandChannel.trySend {
             activeKeys.clear()
+            keyDownTimes.clear()
             var prevKeycode: Byte = HidConstants.KEY_NONE
             var prevModifier: Byte = HidConstants.MODIFIER_NONE
             for (ch in snapshot) {
@@ -559,15 +582,15 @@ class HidDeviceManager(private val context: Context) {
                 if (prevKeycode != HidConstants.KEY_NONE &&
                     (stroke.keycode == prevKeycode || stroke.modifier != prevModifier)
                 ) {
-                    delay(8L)
+                    delay(12L)
                 }
-                sendReportDirect(
+                sendReportWithRetry(
                     HidConstants.REPORT_ID_KEYBOARD.toInt(),
                     MacKeyMapper.packKeyboardReport(stroke.modifier, listOf(stroke.keycode))
                 )
-                delay(4L)
-                sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), ByteArray(8))
-                delay(4L)
+                delay(10L)
+                sendReportWithRetry(HidConstants.REPORT_ID_KEYBOARD.toInt(), ByteArray(8))
+                delay(10L)
                 prevKeycode = stroke.keycode
                 prevModifier = stroke.modifier
             }
@@ -581,6 +604,7 @@ class HidDeviceManager(private val context: Context) {
         if (count <= 0) return
         commandChannel.trySend {
             activeKeys.clear()
+            keyDownTimes.clear()
             val downPayload = MacKeyMapper.packKeyboardReport(
                 HidConstants.MODIFIER_NONE,
                 listOf(HidConstants.KEY_BACKSPACE)
@@ -588,28 +612,24 @@ class HidDeviceManager(private val context: Context) {
             val upPayload = ByteArray(8)
             for (i in 0 until count) {
                 if (!isConnected()) break
-                sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), downPayload)
-                delay(4L)
-                sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), upPayload)
-                delay(if (i < count - 1) 8L else 4L)
+                sendReportWithRetry(HidConstants.REPORT_ID_KEYBOARD.toInt(), downPayload)
+                delay(10L)
+                sendReportWithRetry(HidConstants.REPORT_ID_KEYBOARD.toInt(), upPayload)
+                delay(if (i < count - 1) 12L else 10L)
             }
         }
     }
 
     /**
      * Enqueues a keyboard report on the FIFO queue and awaits the boolean return value
-     * of hid.sendReport (with 1 brief retry on false).
+     * of hid.sendReport (with up to 2 brief retries on false).
      */
     suspend fun sendKeyboardReportAwait(modifier: Byte, keycodes: ByteArray): Boolean {
         if (!isConnected()) return false
         val deferred = CompletableDeferred<Boolean>()
         val payload = MacKeyMapper.packKeyboardReport(modifier, keycodes.toList())
         val sent = commandChannel.trySend {
-            var ok = sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), payload)
-            if (!ok && isConnected()) {
-                delay(4L)
-                ok = sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), payload)
-            }
+            val ok = sendReportWithRetry(HidConstants.REPORT_ID_KEYBOARD.toInt(), payload)
             deferred.complete(ok)
         }
         if (sent.isFailure) return false
@@ -626,9 +646,9 @@ class HidDeviceManager(private val context: Context) {
         )
         val releasePayload = byteArrayOf(0x00, 0x00)
         commandChannel.trySend {
-            sendReportDirect(HidConstants.REPORT_ID_CONSUMER.toInt(), pressPayload)
+            sendReportWithRetry(HidConstants.REPORT_ID_CONSUMER.toInt(), pressPayload)
             delay(holdMs)
-            sendReportDirect(HidConstants.REPORT_ID_CONSUMER.toInt(), releasePayload)
+            sendReportWithRetry(HidConstants.REPORT_ID_CONSUMER.toInt(), releasePayload)
         }
     }
 
@@ -638,8 +658,9 @@ class HidDeviceManager(private val context: Context) {
     fun releaseAllKeys() {
         commandChannel.trySend {
             activeKeys.clear()
-            sendReportDirect(HidConstants.REPORT_ID_KEYBOARD.toInt(), ByteArray(8))
-            sendReportDirect(HidConstants.REPORT_ID_CONSUMER.toInt(), ByteArray(2))
+            keyDownTimes.clear()
+            sendReportWithRetry(HidConstants.REPORT_ID_KEYBOARD.toInt(), ByteArray(8))
+            sendReportWithRetry(HidConstants.REPORT_ID_CONSUMER.toInt(), ByteArray(2))
         }
     }
 
