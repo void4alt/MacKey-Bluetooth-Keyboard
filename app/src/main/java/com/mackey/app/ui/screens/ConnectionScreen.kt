@@ -23,27 +23,36 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mackey.app.bluetooth.ConnectionState
+import com.mackey.app.bluetooth.TransportMode
 import com.mackey.app.ui.theme.MacAmber
 import com.mackey.app.ui.theme.MacBlueAccent
 import com.mackey.app.ui.theme.MacGreen
@@ -57,11 +66,27 @@ fun ConnectionScreen(
     onEnableBluetooth: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val transportMode by keyboardViewModel.transportMode.collectAsState()
     val connectionState by keyboardViewModel.connectionState.collectAsState()
     val bondedDevices by keyboardViewModel.bondedDevices.collectAsState()
+    val discoveredHosts by keyboardViewModel.discoveredHosts.collectAsState()
+    val lastWifiHost by keyboardViewModel.lastWifiHost.collectAsState()
 
-    LaunchedEffect(Unit) {
-        keyboardViewModel.refreshBondedDevices()
+    var manualIp by remember(lastWifiHost) { mutableStateOf(lastWifiHost) }
+
+    LaunchedEffect(transportMode) {
+        if (transportMode == TransportMode.BLUETOOTH) {
+            keyboardViewModel.refreshBondedDevices()
+        }
+    }
+
+    DisposableEffect(transportMode) {
+        if (transportMode == TransportMode.WIFI_HOTSPOT) {
+            keyboardViewModel.startWifiDiscovery()
+        }
+        onDispose {
+            keyboardViewModel.stopWifiDiscovery()
+        }
     }
 
     val connectedAddress = (connectionState as? ConnectionState.Connected)?.let {
@@ -75,6 +100,48 @@ fun ConnectionScreen(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // Transport Selector
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Connection Mode",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = transportMode == TransportMode.WIFI_HOTSPOT,
+                            onClick = { keyboardViewModel.setTransportMode(TransportMode.WIFI_HOTSPOT) },
+                            leadingIcon = { Icon(Icons.Default.Wifi, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("Wi-Fi / Hotspot (Fast)", fontSize = 12.sp) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilterChip(
+                            selected = transportMode == TransportMode.BLUETOOTH,
+                            onClick = { keyboardViewModel.setTransportMode(TransportMode.BLUETOOTH) },
+                            leadingIcon = { Icon(Icons.Default.Bluetooth, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("Bluetooth HID", fontSize = 12.sp) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+
         // Status Card
         item {
             Card(
@@ -101,7 +168,8 @@ fun ConnectionScreen(
                         )
 
                         val (statusLabel, statusColor) = when (connectionState) {
-                            is ConnectionState.Connected -> "Connected" to MacGreen
+                            is ConnectionState.Connected,
+                            is ConnectionState.WifiConnected -> "Connected" to MacGreen
                             is ConnectionState.Connecting -> "Connecting…" to MacBlueAccent
                             is ConnectionState.Disconnecting -> "Disconnecting…" to MacAmber
                             is ConnectionState.Disconnected -> "Disconnected" to MacAmber
@@ -131,18 +199,31 @@ fun ConnectionScreen(
                     }
 
                     when (val state = connectionState) {
+                        is ConnectionState.WifiConnected -> {
+                            Text(
+                                text = "Wi-Fi Host: ${state.name} (${state.host}:${state.port})",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Button(
+                                onClick = { keyboardViewModel.disconnectActive() },
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = ButtonDefaults.buttonColors(containerColor = MacRed),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text("Disconnect", fontWeight = FontWeight.Bold)
+                            }
+                        }
                         is ConnectionState.Connected -> {
                             val devName = safeDeviceName(state.device, fallback = "MacBook")
                             val devAddr = safeDeviceAddress(state.device)
-
                             Text(
                                 text = "Connected Host: $devName ($devAddr)",
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-
                             Button(
-                                onClick = { keyboardViewModel.hidManager.disconnect() },
+                                onClick = { keyboardViewModel.disconnectActive() },
                                 modifier = Modifier.fillMaxWidth(),
                                 colors = ButtonDefaults.buttonColors(containerColor = MacRed),
                                 shape = RoundedCornerShape(8.dp)
@@ -182,7 +263,7 @@ fun ConnectionScreen(
                         }
                         is ConnectionState.NotSupported -> {
                             Text(
-                                text = "This device does not support the Bluetooth HID Device profile required to act as a wireless Mac keyboard.",
+                                text = "This device does not support Bluetooth HID. Switch to Wi-Fi / Hotspot mode above for instant typing.",
                                 fontSize = 12.sp,
                                 color = MacRed
                             )
@@ -195,44 +276,50 @@ fun ConnectionScreen(
                                     fontWeight = FontWeight.Medium,
                                     color = MacRed
                                 )
+                            } else if (transportMode == TransportMode.WIFI_HOTSPOT) {
+                                Text(
+                                    text = "Ultra-low-latency TCP over your phone Hotspot or shared Wi-Fi (~1–3ms, zero Bluetooth lag).",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             } else {
                                 Text(
-                                    text = "Connect directly to your MacBook using real Bluetooth HID keyboard profile. No internet, Wi-Fi, or software on Mac required.",
+                                    text = "Connect directly to your MacBook using Bluetooth HID. No software on Mac required.",
                                     fontSize = 12.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                // Make Discoverable Button
-                                Button(
-                                    onClick = {
-                                        val discoverableIntent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
-                                            putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
-                                        }
-                                        if (context is Activity) {
-                                            context.startActivity(discoverableIntent)
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(8.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = MacBlueAccent)
+                            if (transportMode == TransportMode.BLUETOOTH) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.padding(end = 4.dp))
-                                    Text("Make Discoverable", fontSize = 12.sp)
-                                }
+                                    Button(
+                                        onClick = {
+                                            val discoverableIntent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
+                                                putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
+                                            }
+                                            if (context is Activity) {
+                                                context.startActivity(discoverableIntent)
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(8.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = MacBlueAccent)
+                                    ) {
+                                        Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.padding(end = 4.dp))
+                                        Text("Make Discoverable", fontSize = 12.sp)
+                                    }
 
-                                // Re-initialize button
-                                OutlinedButton(
-                                    onClick = { keyboardViewModel.hidManager.initialize() },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(8.dp)
-                                ) {
-                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.padding(end = 4.dp))
-                                    Text("Restart HID", fontSize = 12.sp)
+                                    OutlinedButton(
+                                        onClick = { keyboardViewModel.hidManager.initialize() },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.padding(end = 4.dp))
+                                        Text("Restart HID", fontSize = 12.sp)
+                                    }
                                 }
                             }
                         }
@@ -241,182 +328,325 @@ fun ConnectionScreen(
             }
         }
 
-        // Paired Mac Devices Section
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Paired Devices",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-
-                IconButton(onClick = { keyboardViewModel.refreshBondedDevices() }) {
-                    Icon(
-                        imageVector = Icons.Default.Refresh,
-                        contentDescription = "Refresh Paired Devices",
-                        tint = MacBlueAccent
+        if (transportMode == TransportMode.WIFI_HOTSPOT) {
+            // Discovered Macs on Hotspot / Wi-Fi
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Nearby Macs (Auto-Discovered)",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onBackground
                     )
+                    IconButton(onClick = {
+                        keyboardViewModel.stopWifiDiscovery()
+                        keyboardViewModel.startWifiDiscovery()
+                    }) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Scan Again",
+                            tint = MacBlueAccent
+                        )
+                    }
                 }
             }
-        }
 
-        if (bondedDevices.isEmpty()) {
+            if (discoveredHosts.isEmpty()) {
+                item {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(8.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                    ) {
+                        Text(
+                            text = "Searching for MacKeyReceiver on your Hotspot / Wi-Fi…\nStart the Mac receiver below or enter its IP manually.",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+            } else {
+                items(discoveredHosts, key = { "${it.host}:${it.port}" }) { host ->
+                    val isThisConnected = (connectionState as? ConnectionState.WifiConnected)?.let {
+                        it.host == host.host && it.port == host.port
+                    } == true
+
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(text = host.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    text = "${host.host}:${host.port}",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            if (isThisConnected) {
+                                Button(
+                                    onClick = { keyboardViewModel.disconnectActive() },
+                                    shape = RoundedCornerShape(6.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = MacRed)
+                                ) {
+                                    Text("Disconnect", fontSize = 11.sp)
+                                }
+                            } else {
+                                Button(
+                                    onClick = { keyboardViewModel.connectWifi(host.host, host.port, host.name) },
+                                    shape = RoundedCornerShape(6.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = MacBlueAccent)
+                                ) {
+                                    Text("Connect", fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Manual IP Connect
             item {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(8.dp),
+                    shape = RoundedCornerShape(12.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
                 ) {
-                    Text(
-                        text = "No paired Bluetooth devices found.\nMake this phone discoverable and pair it from your Mac's Bluetooth settings.",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(12.dp)
-                    )
-                }
-            }
-        } else {
-            items(bondedDevices, key = { safeDeviceAddress(it) }) { device ->
-                val name = safeDeviceName(device, fallback = "Unknown Device")
-                val address = safeDeviceAddress(device)
-                val isDeviceConnected = connectedAddress != null && connectedAddress == address
-
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-                ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(text = name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                                if (isDeviceConnected) {
-                                    Text(
-                                        text = "Connected",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MacGreen,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(4.dp))
-                                            .background(MacGreen.copy(alpha = 0.15f))
-                                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                                    )
-                                }
-                            }
-                            Text(text = address, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-
-                        if (isDeviceConnected) {
+                        Text(
+                            text = "Manual IP Connect",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = manualIp,
+                                onValueChange = { manualIp = it },
+                                label = { Text("Mac IP (e.g. 192.168.43.x)") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
                             Button(
-                                onClick = { keyboardViewModel.hidManager.disconnect() },
-                                shape = RoundedCornerShape(6.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = MacRed)
-                            ) {
-                                Text("Disconnect", fontSize = 11.sp)
-                            }
-                        } else {
-                            Button(
-                                onClick = { keyboardViewModel.hidManager.connect(device) },
-                                shape = RoundedCornerShape(6.dp),
+                                onClick = { keyboardViewModel.connectWifi(manualIp) },
+                                enabled = manualIp.isNotBlank(),
+                                shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = MacBlueAccent)
                             ) {
-                                Text("Connect", fontSize = 11.sp)
+                                Text("Connect")
                             }
                         }
                     }
                 }
             }
-        }
 
-        // Step-by-Step macOS Pairing Guide
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+            // Mac Receiver Setup Guide
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
                 ) {
-                    Text(
-                        text = "How to Pair with macOS",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MacBlueAccent
-                    )
-
-                    val steps = listOf(
-                        "1. On your Mac, open System Settings > Bluetooth.",
-                        "2. Tap 'Make Discoverable' above on this phone.",
-                        "3. On your Mac, find 'MacKey Keyboard' in Nearby Devices.",
-                        "4. Click 'Connect'. A 6-digit confirmation code will appear.",
-                        "5. Confirm the code on both your Mac and phone.",
-                        "6. macOS will register the phone as an authentic Bluetooth keyboard.",
-                        "7. If the macOS 'Keyboard Setup Assistant' pops up, select 'ANSI (Standard US)' layout."
-                    )
-
-                    steps.forEach { step ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Text(
-                            text = step,
+                            text = "Quick Mac Setup (1 Command)",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MacBlueAccent
+                        )
+                        Text(
+                            text = "1. Connect your Mac to your phone's Hotspot (or same Wi-Fi).\n2. On your Mac, run in Terminal:",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "swift mac-receiver/MacKeyReceiver.swift",
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MacBlueAccent,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(MaterialTheme.colorScheme.surface)
+                                .padding(10.dp)
+                        )
+                        Text(
+                            text = "3. Grant Terminal Accessibility permission when macOS prompts (System Settings > Privacy & Security > Accessibility).\n4. Tap your Mac above to connect instantly.",
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                     }
                 }
             }
-        }
-
-        // Troubleshooting Guide
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+        } else {
+            // Paired Mac Devices Section (Bluetooth)
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Troubleshooting",
-                        fontSize = 14.sp,
+                        text = "Paired Devices",
+                        fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = MaterialTheme.colorScheme.onBackground
                     )
-                    Text(
-                        text = "• Connection Failed: On your Mac, click the (i) icon next to the phone in Bluetooth settings and click 'Forget This Device'. Then unpair on the phone and pair again.",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = "• Keystrokes Not Appearing: Ensure your phone has Bluetooth turned on and the status above displays 'Connected'. Tap the 'Reset ⌘/⌥' button if modifier keys were held down.",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = "• HID Unsupported: If your phone shows 'HID Unsupported', the manufacturer of your phone model disabled peripheral Bluetooth HID role in their Android kernel build.",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+
+                    IconButton(onClick = { keyboardViewModel.refreshBondedDevices() }) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Refresh Paired Devices",
+                            tint = MacBlueAccent
+                        )
+                    }
+                }
+            }
+
+            if (bondedDevices.isEmpty()) {
+                item {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(8.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                    ) {
+                        Text(
+                            text = "No paired Bluetooth devices found.\nMake this phone discoverable and pair it from your Mac's Bluetooth settings.",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+            } else {
+                items(bondedDevices, key = { safeDeviceAddress(it) }) { device ->
+                    val name = safeDeviceName(device, fallback = "Unknown Device")
+                    val address = safeDeviceAddress(device)
+                    val isDeviceConnected = connectedAddress != null && connectedAddress == address
+
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(text = name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                    if (isDeviceConnected) {
+                                        Text(
+                                            text = "Connected",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MacGreen,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(MacGreen.copy(alpha = 0.15f))
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                                Text(text = address, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+
+                            if (isDeviceConnected) {
+                                Button(
+                                    onClick = { keyboardViewModel.disconnectActive() },
+                                    shape = RoundedCornerShape(6.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = MacRed)
+                                ) {
+                                    Text("Disconnect", fontSize = 11.sp)
+                                }
+                            } else {
+                                Button(
+                                    onClick = { keyboardViewModel.hidManager.connect(device) },
+                                    shape = RoundedCornerShape(6.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = MacBlueAccent)
+                                ) {
+                                    Text("Connect", fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Step-by-Step macOS Pairing Guide
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "How to Pair with macOS",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MacBlueAccent
+                        )
+
+                        val steps = listOf(
+                            "1. On your Mac, open System Settings > Bluetooth.",
+                            "2. Tap 'Make Discoverable' above on this phone.",
+                            "3. On your Mac, find 'MacKey Keyboard' in Nearby Devices.",
+                            "4. Click 'Connect'. A 6-digit confirmation code will appear.",
+                            "5. Confirm the code on both your Mac and phone.",
+                            "6. macOS will register the phone as an authentic Bluetooth keyboard.",
+                            "7. If the macOS 'Keyboard Setup Assistant' pops up, select 'ANSI (Standard US)' layout."
+                        )
+
+                        steps.forEach { step ->
+                            Text(
+                                text = step,
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -442,4 +672,3 @@ private fun safeDeviceAddress(device: BluetoothDevice): String {
         "Unknown Address"
     }
 }
-

@@ -40,7 +40,15 @@ fun ConnectionBadge(
             val name = getSafeDeviceName(connectionState.device)
             Triple("Connected: $name", "Disconnect", MacGreen)
         }
-        is ConnectionState.Connecting -> Triple("Connecting to Mac…", "Connecting…", MacBlueAccent)
+        is ConnectionState.WifiConnected -> Triple(
+            "Wi-Fi: ${connectionState.name}",
+            "Disconnect",
+            MacGreen
+        )
+        is ConnectionState.Connecting -> {
+            val target = connectionState.label ?: "Mac"
+            Triple("Connecting to $target…", "Connecting…", MacBlueAccent)
+        }
         is ConnectionState.Disconnecting -> Triple("Disconnecting…", "Disconnecting…", MacAmber)
         is ConnectionState.Disconnected -> Triple("Disconnected", "Connect", MacAmber)
         is ConnectionState.BluetoothDisabled -> Triple("Bluetooth Disabled", "Enable BT", MacRed)

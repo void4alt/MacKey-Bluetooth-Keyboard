@@ -147,7 +147,7 @@ object MacKeyMapper {
      */
     suspend fun streamTextToMac(
         text: CharSequence,
-        hidManager: HidDeviceManager,
+        hidManager: HidTransport,
         onProgress: (sent: Int, total: Int) -> Unit = { _, _ -> }
     ): Boolean {
         val normalized = text.toString().replace("\r\n", "\n").replace("\r", "\n")

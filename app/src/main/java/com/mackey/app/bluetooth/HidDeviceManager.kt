@@ -33,7 +33,7 @@ import java.util.concurrent.Executors
  * High-performance Bluetooth HID Device Manager.
  * Registers the Android phone as an authentic USB/Bluetooth HID Keyboard for macOS.
  */
-class HidDeviceManager(private val context: Context) {
+class HidDeviceManager(private val context: Context) : HidTransport {
 
     companion object {
         private const val TAG = "HidDeviceManager"
@@ -426,7 +426,7 @@ class HidDeviceManager(private val context: Context) {
         return devices
     }
 
-    fun isConnected(): Boolean {
+    override fun isConnected(): Boolean {
         return currentHostDevice != null &&
             hidDevice != null &&
             _connectionState.value is ConnectionState.Connected
@@ -472,7 +472,7 @@ class HidDeviceManager(private val context: Context) {
     /**
      * Adds keycode to the active 6KRO set (evicting the oldest if > 6) and enqueues the report.
      */
-    fun sendKeyDown(modifier: Byte, keycode: Byte) {
+    override fun sendKeyDown(modifier: Byte, keycode: Byte) {
         commandChannel.trySend {
             if (keycode != HidConstants.KEY_NONE) {
                 if (!activeKeys.contains(keycode) && activeKeys.size >= MAX_KEYS) {
@@ -494,7 +494,7 @@ class HidDeviceManager(private val context: Context) {
     /**
      * Removes ONLY keycode from the active 6KRO set and enqueues the report, keeping other held keys pressed.
      */
-    fun sendKeyUp(keycode: Byte, modifier: Byte) {
+    override fun sendKeyUp(keycode: Byte, modifier: Byte) {
         commandChannel.trySend {
             val downTime = keyDownTimes.remove(keycode)
             if (downTime != null && activeKeys.size <= 1) {
@@ -512,7 +512,7 @@ class HidDeviceManager(private val context: Context) {
     /**
      * Updates the modifier byte while preserving all currently held keys.
      */
-    fun sendModifierUpdate(modifier: Byte) {
+    override fun sendModifierUpdate(modifier: Byte) {
         commandChannel.trySend {
             val payload = MacKeyMapper.packKeyboardReport(modifier, activeKeys)
             sendReportWithRetry(HidConstants.REPORT_ID_KEYBOARD.toInt(), payload)
@@ -524,7 +524,7 @@ class HidDeviceManager(private val context: Context) {
      * If modifier != MODIFIER_NONE: mod down -> mod+key down -> mod key up -> mod up.
      * Otherwise: key down -> delay(holdMs) -> key up.
      */
-    fun sendKeyStroke(modifier: Byte, keycode: Byte, holdMs: Long = 20L, onComplete: (() -> Unit)? = null) {
+    override fun sendKeyStroke(modifier: Byte, keycode: Byte, holdMs: Long, onComplete: (() -> Unit)?) {
         commandChannel.trySend {
             try {
                 activeKeys.clear()
@@ -567,7 +567,7 @@ class HidDeviceManager(private val context: Context) {
     /**
      * Fast FIFO enqueue for Live Type: streams each character sequentially.
      */
-    fun sendTextImmediate(text: CharSequence) {
+    override fun sendTextImmediate(text: CharSequence) {
         if (text.isEmpty()) return
         val snapshot = text.toString()
         commandChannel.trySend {
@@ -600,7 +600,7 @@ class HidDeviceManager(private val context: Context) {
     /**
      * Fast FIFO enqueue of count backspace keystrokes for Live Type deletions.
      */
-    fun sendBackspaces(count: Int) {
+    override fun sendBackspaces(count: Int) {
         if (count <= 0) return
         commandChannel.trySend {
             activeKeys.clear()
@@ -624,7 +624,7 @@ class HidDeviceManager(private val context: Context) {
      * Enqueues a keyboard report on the FIFO queue and awaits the boolean return value
      * of hid.sendReport (with up to 2 brief retries on false).
      */
-    suspend fun sendKeyboardReportAwait(modifier: Byte, keycodes: ByteArray): Boolean {
+    override suspend fun sendKeyboardReportAwait(modifier: Byte, keycodes: ByteArray): Boolean {
         if (!isConnected()) return false
         val deferred = CompletableDeferred<Boolean>()
         val payload = MacKeyMapper.packKeyboardReport(modifier, keycodes.toList())
@@ -639,7 +639,7 @@ class HidDeviceManager(private val context: Context) {
     /**
      * Sends a 2-byte Consumer Control report (Media keys, Volume, Brightness) inside the FIFO queue.
      */
-    fun sendConsumerKey(consumerMask: Short, holdMs: Long = 25L) {
+    override fun sendConsumerKey(consumerMask: Short, holdMs: Long) {
         val pressPayload = byteArrayOf(
             (consumerMask.toInt() and 0xFF).toByte(),
             ((consumerMask.toInt() shr 8) and 0xFF).toByte()
@@ -655,7 +655,7 @@ class HidDeviceManager(private val context: Context) {
     /**
      * Clears the active 6KRO set and enqueues zeroed keyboard + consumer reports in FIFO order.
      */
-    fun releaseAllKeys() {
+    override fun releaseAllKeys() {
         commandChannel.trySend {
             activeKeys.clear()
             keyDownTimes.clear()

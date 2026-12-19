@@ -132,7 +132,7 @@ fun TextInputScreen(
             }
         }
 
-        if (liveTypeEnabled && connectionState !is ConnectionState.Connected) {
+        if (liveTypeEnabled && !connectionState.isConnected) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(8.dp),
@@ -153,7 +153,7 @@ fun TextInputScreen(
             value = textInput,
             onValueChange = { newText ->
                 if (liveTypeEnabled) {
-                    if (connectionState is ConnectionState.Connected) {
+                    if (connectionState.isConnected) {
                         keyboardViewModel.sendLiveTextDiff(textInput, newText)
                         statusMessage = null
                         isError = false
@@ -265,7 +265,7 @@ fun TextInputScreen(
         if (!liveTypeEnabled) {
             Button(
                 onClick = {
-                    if (connectionState !is ConnectionState.Connected) {
+                    if (!connectionState.isConnected) {
                         statusMessage = "Cannot send: Mac is not connected."
                         isError = true
                         return@Button
