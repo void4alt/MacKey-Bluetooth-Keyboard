@@ -446,12 +446,13 @@ fun ConnectionScreen(
                             OutlinedTextField(
                                 value = manualIp,
                                 onValueChange = { manualIp = it },
-                                label = { Text("Mac IP (e.g. 192.168.43.x)") },
+                                label = { Text("Mac IP (10.x.x.x or 192.168.x.x)", fontSize = 12.sp) },
+                                placeholder = { Text("Hotspot IP e.g. 10.x.x.x", fontSize = 12.sp) },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f)
                             )
                             Button(
-                                onClick = { keyboardViewModel.connectWifi(manualIp) },
+                                onClick = { keyboardViewModel.connectWifi(manualIp.trim()) },
                                 enabled = manualIp.isNotBlank(),
                                 shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = MacBlueAccent)

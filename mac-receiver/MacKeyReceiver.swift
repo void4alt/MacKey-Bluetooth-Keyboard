@@ -98,6 +98,8 @@ private let hidToMacKeyCode: [UInt8: CGKeyCode] = [
 
 private var heldKeys = Set<CGKeyCode>()
 private let eventQueue = DispatchQueue(label: "mackey.event.queue", qos: .userInteractive)
+private let eventSource = CGEventSource(stateID: .hidSystemState)
+private var hasLoggedFirstPacket = false
 
 private func cgFlags(from modifierMask: UInt8) -> CGEventFlags {
     var flags: CGEventFlags = []
@@ -111,8 +113,8 @@ private func cgFlags(from modifierMask: UInt8) -> CGEventFlags {
 private func postKey(hidCode: UInt8, modifierMask: UInt8, isDown: Bool) {
     if hidCode == 0x39 && isDown {
         // Toggle Caps Lock via HID-style key up/down
-        if let downEv = CGEvent(keyboardEventSource: nil, virtualKey: 0x39, keyDown: true),
-           let upEv = CGEvent(keyboardEventSource: nil, virtualKey: 0x39, keyDown: false) {
+        if let downEv = CGEvent(keyboardEventSource: eventSource, virtualKey: 0x39, keyDown: true),
+           let upEv = CGEvent(keyboardEventSource: eventSource, virtualKey: 0x39, keyDown: false) {
             downEv.post(tap: .cghidEventTap)
             upEv.post(tap: .cghidEventTap)
         }
@@ -126,14 +128,14 @@ private func postKey(hidCode: UInt8, modifierMask: UInt8, isDown: Bool) {
         heldKeys.remove(macKey)
     }
 
-    guard let event = CGEvent(keyboardEventSource: nil, virtualKey: macKey, keyDown: isDown) else { return }
+    guard let event = CGEvent(keyboardEventSource: eventSource, virtualKey: macKey, keyDown: isDown) else { return }
     event.flags = cgFlags(from: modifierMask)
     event.post(tap: .cghidEventTap)
 }
 
 private func releaseAll() {
     for macKey in heldKeys {
-        if let event = CGEvent(keyboardEventSource: nil, virtualKey: macKey, keyDown: false) {
+        if let event = CGEvent(keyboardEventSource: eventSource, virtualKey: macKey, keyDown: false) {
             event.flags = []
             event.post(tap: .cghidEventTap)
         }
@@ -182,6 +184,13 @@ private func handlePacket(_ bytes: [UInt8]) {
     let hi = bytes[3]
 
     eventQueue.async {
+        if !hasLoggedFirstPacket {
+            hasLoggedFirstPacket = true
+            print("First keystroke packet received!")
+            if !AXIsProcessTrusted() {
+                print("WARNING: Accessibility permission missing — macOS is ignoring keystrokes!")
+            }
+        }
         switch op {
         case .keyDown:
             postKey(hidCode: keyOrLo, modifierMask: modifier, isDown: true)

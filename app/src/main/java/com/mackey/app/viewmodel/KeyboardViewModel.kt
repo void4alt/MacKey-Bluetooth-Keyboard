@@ -68,7 +68,14 @@ class KeyboardViewModel(application: Application) : AndroidViewModel(application
     val discoveredHosts: StateFlow<List<DiscoveredMacHost>> = wifiClient.discoveredHosts
 
     private val activeTransport: HidTransport
-        get() = if (_transportMode.value == TransportMode.WIFI_HOTSPOT) wifiClient else hidManager
+        get() = when {
+            _transportMode.value == TransportMode.WIFI_HOTSPOT -> {
+                if (!wifiClient.isConnected() && hidManager.isConnected()) hidManager else wifiClient
+            }
+            else -> {
+                if (!hidManager.isConnected() && wifiClient.isConnected()) wifiClient else hidManager
+            }
+        }
 
     // Caps Lock state (combines host LED feedback + local toggle)
     private val _capsLockState = MutableStateFlow(false)
@@ -111,6 +118,22 @@ class KeyboardViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             hidManager.capsLockActive.collect { hostCaps ->
                 _capsLockState.value = hostCaps
+            }
+        }
+        viewModelScope.launch {
+            hidManager.connectionState.collect { btState ->
+                if (btState is ConnectionState.Connected && !wifiClient.isConnected()) {
+                    _transportMode.value = TransportMode.BLUETOOTH
+                    prefs.edit().putString("transport_mode", TransportMode.BLUETOOTH.name).apply()
+                }
+            }
+        }
+        viewModelScope.launch {
+            wifiClient.connectionState.collect { wifiState ->
+                if (wifiState is ConnectionState.WifiConnected) {
+                    _transportMode.value = TransportMode.WIFI_HOTSPOT
+                    prefs.edit().putString("transport_mode", TransportMode.WIFI_HOTSPOT.name).apply()
+                }
             }
         }
     }
